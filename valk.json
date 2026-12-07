@@ -1,6 +1,6 @@
 {
     "name": "ghost-town",
-    "use": "0.10.8",
+    "use": "0.10.9",
     "make": {
         "build": {
             "cmd": "valk build ./src --release -o ./ghost-town-server"
