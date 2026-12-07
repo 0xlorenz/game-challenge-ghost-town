@@ -552,7 +552,7 @@ const prof = {
 
 const hotspot = { x: 5000, y: 5000, r: 200, tick: 0 };
 const BOSS_HOME = { x: 5050, y: 950, r: 260 };
-const boss = { alive: true, x: 5050, y: 950, rx: 5050, ry: 950, hp: 15000, maxHp: 15000, respawnEndAt: 0 };
+const boss = { alive: true, x: 5050, y: 950, rx: 5050, ry: 950, hp: 30000, maxHp: 30000, respawnEndAt: 0 };
 let tetheredBoss = false;
 let serverTetherBoss = false;
 let activeRifts = [];
@@ -1383,7 +1383,7 @@ function handleFrame(op, r) {
     boss.x = r.f32();
     boss.y = r.f32();
     boss.hp = r.u32();
-    boss.maxHp = r.u32() || 15000;
+    boss.maxHp = r.u32() || 30000;
     const remTicks = r.u32();
     boss.respawnEndAt = boss.alive ? 0 : (performance.now() + remTicks * 50);
     if (!wasAlive && boss.alive) {
