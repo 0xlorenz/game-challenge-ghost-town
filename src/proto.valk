@@ -15,6 +15,7 @@ value C_TRAP (0xA5)     // payload: empty (deploys Electro-Trap if unlocked & of
 value C_HIT (0xA6)      // legacy no-op (damage is now 100% server-authoritative!)
 value C_CHEST (0xA7)    // payload: u8 landmark_idx (0..19)
 value C_TETHER (0xA8)   // payload: u8 tier (0..4, or 255=stop), f32 ghost_x, f32 ghost_y, u16 haunt_id
+value C_AUTH (0xA9)     // payload: str token (0 or 64 hex chars; server-side account persistence)
 
 // Core opcodes: Server -> Client
 value S_WELCOME (0x81)
@@ -33,6 +34,7 @@ value S_FEED (0xA3)
 value S_RIFTS (0xA4)
 value S_HAZARD (0xA5)   // payload: u8 kind (0=bullet, 1=ring), f32 x, f32 y, f32 p0 (vx or r), f32 p1 (vy or telegraph_sec), u8 color_id
 value S_BOSS (0xA6)     // payload: u8 alive, f32 x, f32 y, u32 hp, u32 max_hp, u32 respawn_ticks
+value S_AUTH (0xA7)     // payload: str token (64-char hex secret token stored by client in localStorage)
 
 value EXT_FIRST (0xA0)
 
@@ -65,6 +67,7 @@ value PROF_DEPOSITED_FULL (9)
 value PROF_CHEST (10)
 value PROF_OVERHEAT (11)
 value PROF_BOSS_KILL (12)
+value PROF_RESTORED (13)
 
 // S_FEED kinds
 value FEED_LORD (1)
@@ -226,6 +229,13 @@ fn parse_client_frame(op: u8, payload: local &[u8]) ClientMsg {
         let hid: u32 = len == 11 ? slice_u16_le(payload, 9).to(u32) : 0xFFFF
         return ClientMsg { op: C_TETHER, arg0: payload[0], dx: gx, dy: gy, seq: hid }
     }
+    if op == C_AUTH {
+        if len < 1 : return ClientMsg {}
+        let n = payload[0].to(uint)
+        if n > 64 || 1 + n != len : return ClientMsg {}
+        let tok = n > 0 ? payload.view(1, n).to_string() : ""
+        return ClientMsg { op: C_AUTH, name: tok }
+    }
     if op >= EXT_FIRST {
         return ClientMsg { op: op }
     }
@@ -363,5 +373,11 @@ fn write_boss(buf: ByteBuffer, alive: bool, x: f32, y: f32, hp: u32, max_hp: u32
     buf.write_u32_le(hp)
     buf.write_u32_le(max_hp)
     buf.write_u32_le(respawn_ticks)
+    frame_end(buf, at)
+}
+
+fn write_auth(buf: ByteBuffer, token: String) {
+    let at = frame_begin(buf, S_AUTH)
+    buf_write_str(buf, token)
     frame_end(buf, at)
 }

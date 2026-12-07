@@ -333,7 +333,7 @@ class IoPortWorker {
             let msg = parse_client_frame(op, payload)
             if msg.op == 0 : return (false, count)
             count += 1
-            if op < EXT_FIRST || op == C_DEPOSIT || op == C_BUY_UPGRADE || op == C_CHAT || op == C_TRAP || op == C_CHEST || op == C_TETHER {
+            if op < EXT_FIRST || op == C_DEPOSIT || op == C_BUY_UPGRADE || op == C_CHAT || op == C_TRAP || op == C_CHEST || op == C_TETHER || op == C_AUTH {
                 this.local_inbox.append(NetEvent {
                     kind: EV_MSG
                     conn: conn

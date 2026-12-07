@@ -640,6 +640,7 @@ class Player {
     unlocked_layers: u8 (1)
     chests_mask: u32 (0)
     has_crown: bool (false)
+    account: ?SavedAccount (null)
 
     // Action timers & server-authoritative combat state
     beam_until: u32 (0)
@@ -724,6 +725,7 @@ class World {
     haunts: Array[WorldHaunt] (.{})
     last_feed_tick: u32 (0)
     no_death: bool (false)
+    accounts: AccountStore
 
     // Shared World Boss state (shared HP, shared attacks, shared 3-min respawn!)
     boss_alive: bool (true)
@@ -768,7 +770,7 @@ class World {
 
     bcast: ByteBuffer (.new(256))
 
-    static fn new(seed: u64, map: TerrainMap, udp: UdpServerPool) World {
+    static fn new(seed: u64, map: TerrainMap, udp: UdpServerPool, accounts_path: String) World {
         let snap = FanSnapshot {}
         let i: uint = 0
         while i < NUM_PORTS {
@@ -783,6 +785,7 @@ class World {
             hotspot: HotspotPath.new(seed, map)
             haunts: build_world_haunts()
             snap_lock: sl
+            accounts: AccountStore.new(accounts_path)
         }
         // 3 simultaneous staggered Hell-Rifts with longer lifetimes (120s, 140s, 160s)
         w.rifts.append(RiftSlot { expires_tick: 1800, lifetime: 2400 })
@@ -1095,9 +1098,32 @@ class World {
         this.online += 1
     }
 
+    fn sync_player_account(p: Player, keep_safe_plasma: bool) {
+        let acc = p.account ?! return
+        acc.cash = p.cash
+        acc.plasma = (keep_safe_plasma && is_in_sanctuary(p.x, p.y)) ? p.plasma : 0
+        acc.stream_lv = p.stream_lv
+        acc.reach_lv = p.reach_lv
+        acc.cooler_lv = p.cooler_lv
+        acc.tank_lv = p.tank_lv
+        acc.armor_lv = p.armor_lv
+        acc.trap_lv = p.trap_lv
+        acc.regen_lv = p.regen_lv
+        acc.unlocked_layers = p.unlocked_layers
+        acc.chests_mask = p.chests_mask
+        acc.has_crown = p.has_crown
+        this.accounts.dirty = true
+    }
+
     fn remove_player(slot: uint) {
         let p = this.players.get(slot) !? null
         if !isset(p) : return
+        let acc = p.account
+        if isset(acc) {
+            this.sync_player_account(p, true)
+            if acc.active_conn == p.conn : acc.active_conn = 0
+            p.account = null
+        }
         this.conn_slot.remove(p.conn)
         this.players.set(slot, null) _
         lock mut this.snap_lock as s {
@@ -1287,6 +1313,7 @@ class World {
             let reward = chest_reward(idx)
             p.chests_mask |= bit
             p.cash += reward.to(u64)
+            this.sync_player_account(p, false)
             p.send_profile(PROF_CHEST, reward)
             return
         }
@@ -1317,6 +1344,7 @@ class World {
             let reason: u8 = PROF_DEPOSITED
             if at_rift : reason = PROF_DEPOSITED_RIFT
             else if was_full : reason = PROF_DEPOSITED_FULL
+            this.sync_player_account(p, false)
             p.send_profile(reason, delta32)
             return
         }
@@ -1339,6 +1367,7 @@ class World {
                 p.plasma -= from_tank.to(u32)
                 p.cash -= (rem - from_tank)
                 p.unlocked_layers |= 2
+                this.sync_player_account(p, false)
                 p.send_profile(PROF_UPGRADED, uid.to(u32))
                 write_feed(this.bcast, FEED_MAX_GEAR, p.id, p.name, uid.to(u16))
                 return
@@ -1387,10 +1416,62 @@ class World {
                 }
             }
 
+            this.sync_player_account(p, false)
             p.send_profile(PROF_UPGRADED, uid.to(u32))
             if new_lv == max_lv {
                 write_feed(this.bcast, FEED_MAX_GEAR, p.id, p.name, uid.to(u16))
             }
+            return
+        }
+        if ev.op == C_AUTH {
+            if isset(p.account) : return
+            if is_valid_hex_token(ev.text) {
+                let h = this.accounts.hash_token(ev.text)
+                let existing = this.accounts.accounts.get(h) !? null
+                if isset(existing) {
+                    // Cleanly hand off from any previous open tab/connection using the same token
+                    if existing.active_conn != 0 && existing.active_conn != p.conn {
+                        let old_slot = this.conn_slot.get(existing.active_conn) !? uint.$max
+                        if old_slot != uint.$max {
+                            let old_p = this.players.get(old_slot) !? null
+                            if isset(old_p) && old_p.conn == existing.active_conn {
+                                this.sync_player_account(old_p, true)
+                                old_p.account = null
+                            }
+                        }
+                    }
+                    p.cash = existing.cash
+                    p.stream_lv = existing.stream_lv
+                    p.reach_lv = existing.reach_lv
+                    p.cooler_lv = existing.cooler_lv
+                    p.tank_lv = existing.tank_lv
+                    p.armor_lv = existing.armor_lv
+                    p.trap_lv = existing.trap_lv
+                    p.regen_lv = existing.regen_lv
+                    p.unlocked_layers = existing.unlocked_layers | this.map.free_mask
+                    p.chests_mask = existing.chests_mask
+                    p.has_crown = existing.has_crown
+                    p.hp = armor_max_hp(p.armor_lv)
+                    let cap = tank_cap(p.tank_lv)
+                    p.plasma = existing.plasma > cap ? cap : existing.plasma
+                    existing.active_conn = p.conn
+                    p.account = existing
+                    write_auth(p.events, ev.text)
+                    p.send_profile(PROF_RESTORED, 0)
+                    return
+                }
+            }
+            let tok = this.accounts.generate_token()
+            let h = this.accounts.hash_token(tok)
+            let acc = SavedAccount {
+                token_hash: h
+                unlocked_layers: p.unlocked_layers
+                active_conn: p.conn
+            }
+            this.accounts.accounts.set(h, acc)
+            p.account = acc
+            this.sync_player_account(p, false)
+            write_auth(p.events, tok)
             return
         }
         if ev.op == C_CHAT {
@@ -1472,6 +1553,7 @@ class World {
         p.overheat_until = 0
         p.ambient_cd = 30
         p.hazards.clear()
+        this.sync_player_account(p, false)
         p.send_profile(PROF_KNOCKOUT, lost)
     }
 
@@ -1891,6 +1973,7 @@ class World {
                 if this.boss_damagers.has(pl.id) {
                     pl.has_crown = true
                     pl.cash += BOSS_REWARD_PLASMA
+                    this.sync_player_account(pl, false)
                     pl.send_profile(PROF_BOSS_KILL, BOSS_REWARD_PLASMA)
                     slayers += 1
                 }
@@ -2157,6 +2240,9 @@ class World {
             i++
         }
         this.step_boss(tick, boss_nearest)
+        if this.accounts.dirty && (tick % 100) == 0 {
+            this.accounts.flush_if_dirty()
+        }
     }
 
     fn build_grid_and_snapshot() {

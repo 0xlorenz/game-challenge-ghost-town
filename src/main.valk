@@ -7,6 +7,7 @@ fn main(args: Array[String]) {
     let seed: u64 = 42
     let bind_host = "0.0.0.0"
     let terrain_path = "data/ghost_town_terrain.txt"
+    let accounts_path = "data/accounts.bin"
     let cpus = core.cpu_thread_count()
     // Pick exclusive zero-contention UDP socket worker count (divides NUM_PORTS = 16)
     let threads: uint = 1
@@ -34,6 +35,8 @@ fn main(args: Array[String]) {
     let no_death = false
     let env_nd = core.getenv("NO_DEATH") !? ""
     if env_nd == "1" || env_nd == "true" : no_death = true
+    let env_acc = core.getenv("ACCOUNTS_FILE") !? ""
+    if !env_acc.is_empty() : accounts_path = env_acc
 
     let i: uint = 1
     while i < args.length {
@@ -79,12 +82,22 @@ fn main(args: Array[String]) {
             i += 1
             continue
         }
+        if a == "--accounts" && i + 1 < args.length {
+            accounts_path = args.get(i + 1) !? ""
+            i += 2
+            continue
+        }
+        if a == "--no-accounts" {
+            accounts_path = ""
+            i += 1
+            continue
+        }
         i++
     }
 
     let map = (!terrain_path.is_empty() && fs.exists(terrain_path)) ? TerrainMap.load(terrain_path) : TerrainMap.open()
     let udp = UdpServerPool.start(bind_host, port)
-    let world = World.new(seed, map, udp)
+    let world = World.new(seed, map, udp, accounts_path)
     world.no_death = no_death
     let pool = FanPool.new(threads, world.snap_lock, world.slot_kill, world.any_kill)
 

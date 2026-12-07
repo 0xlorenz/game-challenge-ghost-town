@@ -15,6 +15,7 @@ const C = {
   TRAP: 0xA5,
   CHEST: 0xA7,
   TETHER: 0xA8,
+  AUTH: 0xA9,
 };
 
 const S = {
@@ -32,6 +33,7 @@ const S = {
   RIFTS: 0xA4,
   HAZARD: 0xA5,
   BOSS: 0xA6,
+  AUTH: 0xA7,
 };
 
 const REJECT_MSG = {
@@ -1352,6 +1354,17 @@ function handleFrame(op, r) {
     $('#hud-plasma').classList.remove('hidden');
     $('#btn-shop').disabled = false;
     updateHud();
+    let savedTok = '';
+    try { savedTok = localStorage.getItem('gt_auth_token') || ''; } catch (_) {}
+    sendFrame(new W(C.AUTH).str(savedTok));
+    return;
+  }
+
+  if (op === S.AUTH) {
+    const tok = r.str();
+    if (tok && tok.length === 64) {
+      try { localStorage.setItem('gt_auth_token', tok); } catch (_) {}
+    }
     return;
   }
 
@@ -1569,6 +1582,9 @@ function handleFrame(op, r) {
       tetheredGhost = null;
       serverTetherGhost = null;
       addPopup(me.rx, me.ry - 22, `+${fmtNum(delta)}`, '#39ff9c');
+    } else if (reason === 13) {
+      const hasAny = prof.cash > 0 || prof.plasma > 0 || prof.stream > 0 || prof.reach > 0 || prof.cooler > 0 || prof.tank > 0 || prof.armor > 0 || prof.trap > 0 || prof.regen > 0 || prof.chests !== 0 || (prof.layers & 2) !== 0;
+      if (hasAny) showToast('Progress restored!');
     } else if (reason === 12) {
       sfxChest();
       spawnParticles(me.rx, me.ry, '#ffd452', 36, 150);

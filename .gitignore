@@ -3,3 +3,5 @@ ghost-town-server
 __pycache__/
 *.pyc
 *.log
+data/accounts.bin
+data/accounts.bin.tmp
