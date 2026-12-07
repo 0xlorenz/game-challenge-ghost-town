@@ -1,0 +1,724 @@
+// 100% pure safe Valk parallel AOI fan-out using core.RwLock[FanSnapshot] (zero-atomic concurrent reads!)
+
+use valk.core
+use valk.math
+use valk.net
+use valk.sync
+use valk.thread
+
+value GSO_MAX_SEGS (40)
+value SNAP_INIT_CAP (32768)
+
+// Per-slot state owned exclusively by one worker thread (zero sharing, zero locks)
+// vis entries are packed u64: (slot << 32) | id
+class WorkerSlot {
+    player_id: u32 (0)
+    vis: Array[u64] (.{})
+    vis_new: Array[u64] (.{})
+    out: Deque[RelOut] (.{})
+    next_seq: u32 (1)
+    out_bytes: uint (0)
+
+    fn reset(new_id: u32) {
+        this.player_id = new_id
+        this.vis.clear()
+        this.vis_new.clear()
+        this.out.clear()
+        this.next_seq = 1
+        this.out_bytes = 0
+    }
+}
+
+// 100% plain non-atomic world snapshot shared via core.RwLock[FanSnapshot]!
+// Written under `lock mut` during sim; read concurrently by all fan-out threads under `lock` with zero atomics!
+class FanSnapshot {
+    tick: u32 (0)
+    n_slots: uint (0)
+    senders: Array[atomic net.UdpSender] (.{})
+
+    cell_start: Array[u32] (Array[u32]{ 0 x GRID_TOTAL + 1 })
+    grid_slots: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
+    grid_px: Array[f32] (Array[f32]{ 0.0 x SNAP_INIT_CAP })
+    grid_py: Array[f32] (Array[f32]{ 0.0 x SNAP_INIT_CAP })
+    grid_id: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
+    grid_fl: Array[u8] (Array[u8]{ 0 x SNAP_INIT_CAP })
+    // recs is stored in GRID ORDER (k * 13) for 100% sequential L1 cache streaming!
+    recs: Array[u8] (Array[u8]{ 0 x SNAP_INIT_CAP * STATE_RECORD_SIZE })
+
+    slot_alive: Array[u8] (Array[u8]{ 0 x SNAP_INIT_CAP })
+    slot_id: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
+    slot_x: Array[f32] (Array[f32]{ 0.0 x SNAP_INIT_CAP })
+    slot_y: Array[f32] (Array[f32]{ 0.0 x SNAP_INIT_CAP })
+    slot_flags: Array[u8] (Array[u8]{ 0 x SNAP_INIT_CAP })
+    slot_layer: Array[u8] (Array[u8]{ 0 x SNAP_INIT_CAP })
+    slot_move_seq: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
+    slot_sock: Array[u8] (Array[u8]{ 0 x SNAP_INIT_CAP })
+    slot_sid: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
+    slot_addr: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
+    slot_port: Array[u16] (Array[u16]{ 0 x SNAP_INIT_CAP })
+    slot_ack: Array[u32] (Array[u32]{ 1 x SNAP_INIT_CAP })
+    slot_recv_next: Array[u32] (Array[u32]{ 1 x SNAP_INIT_CAP })
+    slot_ev_off: Array[uint] (Array[uint]{ 0 x SNAP_INIT_CAP })
+    slot_ev_len: Array[uint] (Array[uint]{ 0 x SNAP_INIT_CAP })
+    slot_name_off: Array[uint] (Array[uint]{ 0 x SNAP_INIT_CAP })
+    slot_name_len: Array[uint] (Array[uint]{ 0 x SNAP_INIT_CAP })
+    slot_chat_off: Array[uint] (Array[uint]{ 0 x SNAP_INIT_CAP })
+    slot_chat_len: Array[uint] (Array[uint]{ 0 x SNAP_INIT_CAP })
+
+    all_events: Array[u8] (Array[u8]{ 0 x 65536 })
+    all_names: Array[u8] (Array[u8]{ 0 x SNAP_INIT_CAP * NAME_STRIDE })
+    all_chats: Array[u8] (Array[u8]{ 0 x 4096 })
+    bcast: Array[u8] (Array[u8]{ 0 x 4096 })
+    bcast_len: uint (0)
+
+    fn ensure_slot_cap(needed: uint) {
+        if this.slot_alive.length >= needed : return
+        let cap = this.slot_alive.length
+        if cap < 1024 : cap = 1024
+        while cap < needed : cap *= 2
+        while this.slot_alive.length < cap {
+            this.slot_alive.append(0)
+            this.slot_id.append(0)
+            this.slot_x.append(0.0)
+            this.slot_y.append(0.0)
+            this.slot_flags.append(0)
+            this.slot_layer.append(0)
+            this.slot_move_seq.append(0)
+            this.slot_sock.append(0)
+            this.slot_sid.append(0)
+            this.slot_addr.append(0)
+            this.slot_port.append(0)
+            this.slot_ack.append(1)
+            this.slot_recv_next.append(1)
+            this.slot_ev_off.append(0)
+            this.slot_ev_len.append(0)
+            this.slot_name_off.append(0)
+            this.slot_name_len.append(0)
+            this.slot_chat_off.append(0)
+            this.slot_chat_len.append(0)
+        }
+        let need_names = cap * NAME_STRIDE
+        while this.all_names.length < need_names : this.all_names.append(0)
+    }
+
+    fn ensure_grid_cap(needed: uint) {
+        if this.grid_slots.length >= needed : return
+        let cap = this.grid_slots.length
+        if cap < 1024 : cap = 1024
+        while cap < needed : cap *= 2
+        while this.grid_slots.length < cap {
+            this.grid_slots.append(0)
+            this.grid_px.append(0.0)
+            this.grid_py.append(0.0)
+            this.grid_id.append(0)
+            this.grid_fl.append(0)
+        }
+        let need_recs = cap * STATE_RECORD_SIZE
+        while this.recs.length < need_recs : this.recs.append(0)
+    }
+}
+
+// Thread-local worker scratch & owned slots (100% pure safe Valk stdlib)
+class WorkerLocal {
+    worker_id: uint
+    num_workers: uint
+    slots: Array[WorkerSlot] (.{})
+    batches: Array[net.UdpSendBatch] (.{})
+
+    stamp: Array[u64] (.{})
+    stamp_gen: u32 (0)
+    sends: Array[u32] (.{})       // stores GRID indices k (sequential in L1!)
+    enters: Array[u32] (.{})      // stores SLOT indices q
+    chat_from: Array[u32] (.{})
+    view_out: ByteBuffer (.new(1024))
+    bcast_chunks: Array[String] (.{})
+    overflow_buf: ByteBuffer (.new(65536))
+
+    static fn new(wid: uint, nworkers: uint) WorkerLocal {
+        let wl = WorkerLocal {
+            worker_id: wid
+            num_workers: nworkers
+        }
+        let i: uint = 0
+        while i < NUM_PORTS {
+            wl.batches.append(net.UdpSendBatch.new(64, 8 * DGRAM_MAX))
+            i++
+        }
+        return wl
+    }
+
+    fn ensure_slot(local_idx: uint) WorkerSlot $inline {
+        while this.slots.length <= local_idx {
+            this.slots.append(WorkerSlot {})
+        }
+        return this.slots.get(local_idx) ! panic("WorkerSlot range error")
+    }
+
+    fn push_rel_str(ws: WorkerSlot, body: String) {
+        let seq = ws.next_seq
+        ws.next_seq += 1
+        ws.out_bytes += body.bytes
+        ws.out.push_back(RelOut { seq: seq, body: body, sent_tick: NEVER_TICK })
+    }
+
+    fn queue_reliable_slice(ws: WorkerSlot, view: local &[u8]) {
+        let total = view.length
+        if total == 0 : return
+        let start: uint = 0
+        let p: uint = 0
+        while p + 2 <= total {
+            let flen = 2 + slice_u16_le(view, p).to(uint)
+            if p + flen > total : break
+            if p + flen - start > REL_MAX && p > start {
+                this.push_rel_str(ws, view.view(start, p - start).to_string())
+                start = p
+            }
+            p += flen
+        }
+        if p > start {
+            this.push_rel_str(ws, view.view(start, p - start).to_string())
+        }
+    }
+
+    fn build_bcast_chunks_slice(view: local &[u8]) {
+        this.bcast_chunks.clear()
+        let total = view.length
+        if total == 0 : return
+        let start: uint = 0
+        let p: uint = 0
+        while p + 2 <= total {
+            let flen = 2 + slice_u16_le(view, p).to(uint)
+            if p + flen > total : break
+            if p + flen - start > REL_MAX && p > start {
+                this.bcast_chunks.append(view.view(start, p - start).to_string())
+                start = p
+            }
+            p += flen
+        }
+        if p > start {
+            this.bcast_chunks.append(view.view(start, p - start).to_string())
+        }
+    }
+
+    // Zero-double-copy direct-to-GSO packer: streams S_STATE via non-atomic slice memcpy!
+    fn pack_and_send(
+        tick: u32,
+        v: uint,
+        ws: WorkerSlot,
+        vx: f32,
+        vy: f32,
+        sid: u32,
+        ack: u32,
+        recv_next: u32,
+        sock_idx: uint,
+        sin_addr: u32,
+        sin_port: u16,
+        move_seq: u32,
+        flags: u8,
+        layer: u8,
+        ev_slice: local &[u8],
+        recs_slice: local &[u8],
+        sender: atomic net.UdpSender,
+        slot_kill: atomic Array[u8]
+    ) {
+        // Free acked reliable messages
+        while !ws.out.is_empty() {
+            let front = ws.out.peek_front() ! break
+            if front.seq >= ack : break
+            ws.out.pop_front() ! break
+            ws.out_bytes -= front.body.bytes
+        }
+
+        // Queue this tick's reliable frames: own events -> shared bcast -> view_out
+        if ev_slice.length > 0 {
+            this.queue_reliable_slice(ws, ev_slice)
+        }
+        let bi: uint = 0
+        while bi < this.bcast_chunks.length {
+            let s = this.bcast_chunks.get(bi) ! break
+            this.push_rel_str(ws, s)
+            bi++
+        }
+        if this.view_out.length > 0 {
+            this.queue_reliable_slice(ws, this.view_out.view(0, this.view_out.length))
+        }
+
+        if ws.out_bytes > MAX_BACKLOG {
+            slot_kill[v] = 1
+            return
+        }
+
+        let batch = this.batches.get(sock_idx) ! return
+        let buf = batch.next_buffer()
+
+        let seg_start: uint = 0
+        let nrel_at: uint = 0
+        let nrel: u16 = 0
+        let segs: uint = 0
+
+        // Open first segment
+        seg_start = buf.length
+        buf.write_byte(K_DATA)
+        buf.write_u32_le(sid)
+        buf.write_u32_le(recv_next)
+        buf.write_u32_le(tick)
+        buf.write_u32_le(ws.next_seq)
+        buf.write_byte(0)
+        buf.write_byte(0)
+        nrel_at = buf.length
+        buf.write_u16_le(0)
+        nrel = 0
+        segs = 1
+
+        // 1. Pack due reliable messages
+        let oi: uint = 0
+        let olen = ws.out.length
+        while oi < olen {
+            let m = ws.out.get(oi) ! break
+            if m.sent_tick == NEVER_TICK || (tick - m.sent_tick) >= RESEND_TICKS {
+                let blen = m.body.bytes
+                let used = buf.length - seg_start
+                let room = DGRAM_MAX - used
+                if REL_HDR + blen > room && used > DATA_HDR {
+                    write_u16_at(buf, nrel_at, nrel)
+                    let pad = DGRAM_MAX - used
+                    if pad > 0 : buf.fill(0, pad)
+
+                    seg_start = buf.length
+                    buf.write_byte(K_DATA)
+                    buf.write_u32_le(sid)
+                    buf.write_u32_le(recv_next)
+                    buf.write_u32_le(tick)
+                    buf.write_u32_le(ws.next_seq)
+                    buf.write_byte(segs.to(u8))
+                    buf.write_byte(0)
+                    nrel_at = buf.length
+                    buf.write_u16_le(0)
+                    nrel = 0
+                    segs += 1
+                }
+                buf.write_u32_le(m.seq)
+                buf.write_u16_le(blen.to(u16))
+                buf.write(m.body)
+                nrel += 1
+                m.sent_tick = tick
+            }
+            oi++
+        }
+
+        // 2. Stream S_STATE DIRECTLY from grid-ordered recs into GSO segments via non-atomic slice memcpy!
+        let scount = this.sends.length
+        if scount > 0 {
+            let state_hdr: uint = 9
+            let s_idx: uint = 0
+            while s_idx < scount {
+                let cur_used = buf.length - seg_start
+                let cur_room = DGRAM_MAX - cur_used
+                if cur_room < state_hdr + STATE_RECORD_SIZE {
+                    write_u16_at(buf, nrel_at, nrel)
+                    let pad = DGRAM_MAX - cur_used
+                    if pad > 0 : buf.fill(0, pad)
+
+                    seg_start = buf.length
+                    buf.write_byte(K_DATA)
+                    buf.write_u32_le(sid)
+                    buf.write_u32_le(recv_next)
+                    buf.write_u32_le(tick)
+                    buf.write_u32_le(ws.next_seq)
+                    buf.write_byte(segs.to(u8))
+                    buf.write_byte(0)
+                    nrel_at = buf.length
+                    buf.write_u16_le(0)
+                    nrel = 0
+                    segs += 1
+                    continue
+                }
+                let rem = scount - s_idx
+                let fit = (cur_room - state_hdr) / STATE_RECORD_SIZE
+                let k = fit < rem ? fit : rem
+                let body_len = (1 + 4 + 2 + k * STATE_RECORD_SIZE).to(u16)
+                buf.write_u16_le(body_len)
+                buf.write_byte(S_STATE)
+                buf.write_u32_le(tick)
+                buf.write_u16_le(k.to(u16))
+                let j: uint = 0
+                while j < k {
+                    let gidx = (this.sends.get(s_idx + j) ! break).to(uint)
+                    buf.write(recs_slice.view(gidx * STATE_RECORD_SIZE, STATE_RECORD_SIZE))
+                    j++
+                }
+                s_idx += k
+            }
+        }
+
+        // 3. Write S_TICK_END (21 bytes) directly into current or fresh segment
+        let te_used = buf.length - seg_start
+        if DGRAM_MAX - te_used < 21 && te_used > DATA_HDR {
+            write_u16_at(buf, nrel_at, nrel)
+            let pad = DGRAM_MAX - te_used
+            if pad > 0 : buf.fill(0, pad)
+
+            seg_start = buf.length
+            buf.write_byte(K_DATA)
+            buf.write_u32_le(sid)
+            buf.write_u32_le(recv_next)
+            buf.write_u32_le(tick)
+            buf.write_u32_le(ws.next_seq)
+            buf.write_byte(segs.to(u8))
+            buf.write_byte(0)
+            nrel_at = buf.length
+            buf.write_u16_le(0)
+            nrel = 0
+            segs += 1
+        }
+        write_tick_end(buf, tick, move_seq, vx, vy, flags, layer)
+
+        // Finalize final segment and patch nseg in every segment header
+        write_u16_at(buf, nrel_at, nrel)
+        let nseg_u8 = segs.to(u8)
+        let s: uint = 0
+        while s < segs {
+            buf[s * DGRAM_MAX + NSEG_AT] = nseg_u8
+            s++
+        }
+
+        if segs <= GSO_MAX_SEGS {
+            batch.commit_ipv4(sin_addr, sin_port, segs > 1 ? DGRAM_MAX.to(u16) : 0)
+            if batch.is_full() : sender.send_batch(batch)
+        } else {
+            this.overflow_buf.clear()
+            this.overflow_buf.write(buf)
+            let total_bytes = this.overflow_buf.length
+            let off: uint = 0
+            let max_chunk = GSO_MAX_SEGS * DGRAM_MAX
+            while off < total_bytes {
+                let cbytes = total_bytes - off
+                if cbytes > max_chunk : cbytes = max_chunk
+                let dst = batch.next_buffer()
+                dst.write(this.overflow_buf.view(off, cbytes))
+                batch.commit_ipv4(sin_addr, sin_port, cbytes > DGRAM_MAX ? DGRAM_MAX.to(u16) : 0)
+                if batch.is_full() : sender.send_batch(batch)
+                off += cbytes
+            }
+        }
+    }
+}
+
+// Runs one worker's slice of the tick under a shared read-only `lock sl as snap`:
+// 100% plain non-atomic loads + hoisted loop bounds checks + direct slice memcpy!
+fn fan_worker_tick(sl: core.RwLock[FanSnapshot], wl: WorkerLocal, slot_kill: atomic Array[u8]) {
+    lock sl as snap {
+        let n = snap.n_slots
+        if n == 0 : return
+
+        while wl.stamp.length < n {
+            wl.stamp.append(0)
+        }
+        wl.build_bcast_chunks_slice(snap.bcast.view(0, snap.bcast_len))
+
+        let tick = snap.tick
+        let cell_start = snap.cell_start
+        let grid_slots = snap.grid_slots
+        let grid_px = snap.grid_px
+        let grid_py = snap.grid_py
+        let grid_id = snap.grid_id
+        let grid_fl = snap.grid_fl
+        let s_alive = snap.slot_alive
+        let s_id = snap.slot_id
+        let s_x = snap.slot_x
+        let s_y = snap.slot_y
+        let s_flags = snap.slot_flags
+        let s_layer = snap.slot_layer
+        let s_move_seq = snap.slot_move_seq
+        let s_sock = snap.slot_sock
+        let s_sid = snap.slot_sid
+        let s_addr = snap.slot_addr
+        let s_port = snap.slot_port
+        let s_ack = snap.slot_ack
+        let s_recv_next = snap.slot_recv_next
+        let s_ev_off = snap.slot_ev_off
+        let s_ev_len = snap.slot_ev_len
+        let s_name_off = snap.slot_name_off
+        let s_name_len = snap.slot_name_len
+        let s_chat_off = snap.slot_chat_off
+        let s_chat_len = snap.slot_chat_len
+        let all_events = snap.all_events
+        let all_names = snap.all_names
+        let all_chats = snap.all_chats
+        let recs_slice = snap.recs.view(0, snap.recs.length)
+        let stamp = wl.stamp
+
+        let r_keep: f32 = AOI_KEEP
+        let r_keep_sq: f32 = AOI_KEEP * AOI_KEEP
+        let r_aoi_sq: f32 = AOI_DIST * AOI_DIST
+        let r_near_sq: f32 = NEAR_DIST * NEAR_DIST
+
+        let v = wl.worker_id
+        let stride = wl.num_workers
+        let local_idx: uint = 0
+
+        while v < n {
+            if s_alive[v] == 0 {
+                v += stride
+                local_idx += 1
+                continue
+            }
+
+            let pid = s_id[v]
+            let ws = wl.ensure_slot(local_idx)
+            if ws.player_id != pid {
+                ws.reset(pid)
+            }
+
+            wl.stamp_gen += 2
+            if wl.stamp_gen < 2 {
+                stamp.set_all(0)
+                wl.stamp_gen = 2
+            }
+            let was: u64 = wl.stamp_gen.to(u64) << 32
+            let kept: u64 = (wl.stamp_gen + 1).to(u64) << 32
+
+            let vi: uint = 0
+            let vlen = ws.vis.length
+            while vi < vlen {
+                let packed = ws.vis.get(vi) ! break
+                let eslot = (packed >> 32).to(uint)
+                let eid = packed & 0xFFFFFFFF
+                stamp.set(eslot, was | eid) _
+                vi++
+            }
+
+            wl.sends.clear()
+            wl.enters.clear()
+            wl.chat_from.clear()
+            ws.vis_new.clear()
+            wl.view_out.clear()
+
+            let vx = s_x[v]
+            let vy = s_y[v]
+            let y0 = cell_coord(vy - r_keep)
+            let y1 = cell_coord(vy + r_keep)
+
+            let gy = y0
+            while gy <= y1 {
+                let top = gy.to(f32) * GRID_CELL
+                let bot = (gy + 1).to(f32) * GRID_CELL
+                let dy_cell: f32 = 0.0
+                if vy < top : dy_cell = top - vy
+                else if vy > bot : dy_cell = vy - bot
+
+                if dy_cell <= r_keep {
+                    let w = math.sqrt((r_keep_sq - dy_cell * dy_cell).to(f64)).to(f32) + 0.01
+                    let x0 = cell_coord(vx - w)
+                    let x1 = cell_coord(vx + w)
+                    let row = gy * GRID_DIM
+                    let a = cell_start[row + x0].to(uint)
+                    let b = cell_start[row + x1 + 1].to(uint)
+
+                    let k = a
+                    while k < b {
+                        let dx = grid_px[k] - vx
+                        let dy = grid_py[k] - vy
+                        let d2 = dx * dx + dy * dy
+                        if d2 <= r_keep_sq {
+                            let q = grid_slots[k]
+                            if q.to(uint) != v {
+                                let qid = grid_id[k]
+                                let qu = q.to(uint)
+                                let cur_stamp = stamp.get(qu) !? 0
+                                let seen = cur_stamp == (was | qid.to(u64))
+                                if seen || d2 <= r_aoi_sq {
+                                    stamp.set(qu, kept | qid.to(u64)) _
+                                    ws.vis_new.append((q.to(u64) << 32) | qid.to(u64))
+                                    let fl = grid_fl[k]
+                                    if !seen {
+                                        wl.enters.append(q)
+                                        wl.sends.append(k.to(u32))
+                                    } else if d2 <= r_near_sq || (fl & (FL_CHANGED | FL_DUE)) != 0 {
+                                        wl.sends.append(k.to(u32))
+                                    }
+                                    if (fl & FL_CHAT) != 0 && d2 <= r_aoi_sq {
+                                        wl.chat_from.append(q)
+                                    }
+                                }
+                            }
+                        }
+                        k++
+                    }
+                }
+                gy++
+            }
+            if s_chat_len[v] > 0 {
+                wl.chat_from.append(v.to(u32))
+            }
+
+            // 1. Reliable INFO (direct non-atomic slice memcpy!)
+            let ei: uint = 0
+            while ei < wl.enters.length {
+                let q = wl.enters.get(ei) ! break
+                let qu = q.to(uint)
+                let qid = s_id[qu]
+                let noff = s_name_off[qu]
+                let nlen = s_name_len[qu]
+                let at = frame_begin(wl.view_out, S_INFO)
+                wl.view_out.write_u32_le(qid)
+                wl.view_out.write_byte(nlen.to(u8))
+                wl.view_out.write(all_names.view(noff, nlen))
+                frame_end(wl.view_out, at)
+                ei++
+            }
+
+            // 2. Reliable LEAVE
+            let leaves_at: uint = uint.$max
+            let nleave: uint = 0
+            vi = 0
+            while vi < vlen {
+                let packed = ws.vis.get(vi) ! break
+                let eslot = (packed >> 32).to(uint)
+                let eid = packed & 0xFFFFFFFF
+                let cur_stamp = stamp.get(eslot) !? 0
+                let still = cur_stamp == (kept | eid)
+                if !still {
+                    if leaves_at == uint.$max || nleave == LEAVE_UDP_IDS {
+                        if leaves_at != uint.$max {
+                            write_u16_at(wl.view_out, leaves_at + 7, nleave.to(u16))
+                            frame_end(wl.view_out, leaves_at)
+                        }
+                        leaves_at = frame_begin(wl.view_out, S_LEAVE)
+                        wl.view_out.write_u32_le(tick)
+                        wl.view_out.write_u16_le(0)
+                        nleave = 0
+                    }
+                    wl.view_out.write_u32_le(eid.to(u32))
+                    nleave += 1
+                }
+                vi++
+            }
+            if leaves_at != uint.$max {
+                write_u16_at(wl.view_out, leaves_at + 7, nleave.to(u16))
+                frame_end(wl.view_out, leaves_at)
+            }
+
+            // 3. Reliable proximity CHAT
+            let ci: uint = 0
+            while ci < wl.chat_from.length {
+                let q = wl.chat_from.get(ci) ! break
+                let qu = q.to(uint)
+                let clen = s_chat_len[qu]
+                if clen > 0 {
+                    let coff = s_chat_off[qu]
+                    let qid = s_id[qu]
+                    let at = frame_begin(wl.view_out, S_CHAT)
+                    wl.view_out.write_u32_le(qid)
+                    wl.view_out.write_byte(clen.to(u8))
+                    wl.view_out.write(all_chats.view(coff, clen))
+                    frame_end(wl.view_out, at)
+                }
+                ci++
+            }
+
+            // 4. Direct-to-GSO pack & send (reliable + S_STATE + S_TICK_END)
+            let sock_idx = s_sock[v].to(uint)
+            let sender = snap.senders.get(sock_idx) ! {
+                v += stride
+                local_idx += 1
+                continue
+            }
+            let ev_len = s_ev_len[v]
+            let ev_slice = ev_len > 0 ? all_events.view(s_ev_off[v], ev_len) : all_events.view(0, 0)
+            wl.pack_and_send(
+                tick,
+                v,
+                ws,
+                vx,
+                vy,
+                s_sid[v],
+                s_ack[v],
+                s_recv_next[v],
+                sock_idx,
+                s_addr[v],
+                s_port[v],
+                s_move_seq[v],
+                s_flags[v],
+                s_layer[v],
+                ev_slice,
+                recs_slice,
+                sender,
+                slot_kill
+            )
+
+            let tmp = ws.vis
+            ws.vis = ws.vis_new
+            ws.vis_new = tmp
+
+            v += stride
+            local_idx += 1
+        }
+
+        // Flush remaining partial sendmmsg batches across all 16 ports
+        let s: uint = 0
+        while s < NUM_PORTS {
+            let b = wl.batches.get(s) ! break
+            if b.count > 0 {
+                let snd = snap.senders.get(s) ! break
+                snd.send_batch(b)
+            }
+            s++
+        }
+    }
+}
+
+class FanPool {
+    num_workers: uint (1)
+    snap_lock: core.RwLock[FanSnapshot]
+    slot_kill: atomic Array[u8]
+    start_bar: ?atomic sync.Barrier (null)
+    done_bar: ?atomic sync.Barrier (null)
+    main_local: WorkerLocal
+
+    static fn new(num_workers: uint, snap_lock: core.RwLock[FanSnapshot], slot_kill: atomic Array[u8]) FanPool {
+        if num_workers < 1 : num_workers = 1
+        let pool = FanPool {
+            num_workers: num_workers
+            snap_lock: snap_lock
+            slot_kill: slot_kill
+            main_local: WorkerLocal.new(0, num_workers)
+        }
+        if num_workers > 1 {
+            let sb: atomic sync.Barrier = sync.Barrier.new(num_workers) ! panic("start barrier init failed")
+            let db: atomic sync.Barrier = sync.Barrier.new(num_workers) ! panic("done barrier init failed")
+            pool.start_bar = sb
+            pool.done_bar = db
+
+            let w: uint = 1
+            while w < num_workers {
+                let wid = w
+                let nw = num_workers
+                let sl = snap_lock
+                let sk = slot_kill
+                thread.start(fn() {
+                    let wl = WorkerLocal.new(wid, nw)
+                    while true {
+                        sb.wait() _
+                        fan_worker_tick(sl, wl, sk)
+                        db.wait() _
+                    }
+                }) ! panic("Failed to spawn fanout worker")
+                w++
+            }
+        }
+        return pool
+    }
+
+    fn execute() {
+        let sb = this.start_bar
+        let db = this.done_bar
+        if isset(sb) && isset(db) {
+            sb.wait() _
+            fan_worker_tick(this.snap_lock, this.main_local, this.slot_kill)
+            db.wait() _
+        } else {
+            fan_worker_tick(this.snap_lock, this.main_local, this.slot_kill)
+        }
+    }
+}

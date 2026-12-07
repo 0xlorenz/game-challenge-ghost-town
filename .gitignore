@@ -1,0 +1,5 @@
+ghost-town-server
+.valk/
+__pycache__/
+*.pyc
+*.log
