@@ -1033,8 +1033,8 @@ class World {
         this.next_id += 1
         let name = clean_name(raw_name, id)
 
-        // Spread spawns organically across all 7 Safe Zones and the central-south frontier
-        // so players start safely near camps and can reach any hotspot in period 0
+        // Spread spawns organically across the wide Southern Frontier Belt (low-level Tier 0 Wisp zone)
+        // and the 4 Southern Starter Safe Havens so beginners always start in a safe area
         let sx: f32 = 4150.0
         let sy: f32 = 8820.0
         let tries: uint = 0
@@ -1042,17 +1042,14 @@ class World {
             let cx: f32 = 0.0
             let cy: f32 = 0.0
             if (this.rng.next() & 1) == 0 {
-                // Wide balanced frontier trails & meadows (x=1200..8800, y=1400..8800)
-                cx = (1200.0 + this.rng.draw_f64() * 7600.0).to(f32)
-                cy = (1400.0 + this.rng.draw_f64() * 7400.0).to(f32)
+                // Wide Southern Frontier meadows & trails (x=500..9500, y=7900..9500)
+                cx = (500.0 + this.rng.draw_f64() * 9000.0).to(f32)
+                cy = (7900.0 + this.rng.draw_f64() * 1600.0).to(f32)
             } else {
-                // Balanced across South (0..3), Mid (4..5), and North (6) Safe Zones
-                let band = this.rng.next() % 3
-                let pidx: uint = 6
-                if band == 0 : pidx = (this.rng.next() % NUM_START_ZONES.to(u64)).to(uint)
-                else if band == 1 : pidx = 4 + (this.rng.next() % 2).to(uint)
+                // Around the 4 Southern Starter Safe Havens with generous 240m spread
+                let pidx = (this.rng.next() % NUM_START_ZONES.to(u64)).to(uint)
                 let ang = math.TAU * this.rng.draw_f64()
-                let dist = 45.0 + this.rng.draw_f64() * 200.0
+                let dist = 45.0 + this.rng.draw_f64() * 240.0
                 cx = clamp_f32((portal_x(pidx).to(f64) + math.cos(ang) * dist).to(f32), 50.0, 9950.0)
                 cy = clamp_f32((portal_y(pidx).to(f64) + math.sin(ang) * dist).to(f32), 50.0, 9950.0)
             }
