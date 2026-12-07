@@ -729,20 +729,24 @@ class World {
     boss_atk_cd: u16 (42)
     boss_atk_pattern: u8 (0)
     boss_nova_rot: f64 (0.0)
-    boss_hazards: Array[ServerHazard] (.{})
+    boss_hazards: Array[ServerHazard] (.new(96))
     boss_damagers: HashMap[u32, bool] (.{})
+    boss_fighters: Array[Player] (.new(64))
+    boss_notify: Array[Player] (.new(128))
 
-    players: Array[?Player] (.{})
-    free_slots: Array[uint] (.{})
+    players: Array[?Player] (.new(SNAP_INIT_CAP))
+    free_slots: Array[uint] (.new(1024))
     next_id: u32 (1)
     online: uint (0)
 
     conn_slot: HashMap[u32, uint] (.{})
     pending: HashMap[u32, PendingConn] (.{})
+    drain_buf: Array[NetEvent] (.new(2048))
+    dead_pending: Array[u32] (.new(64))
 
     cell_count: Array[u32] (Array[u32]{ 0 x GRID_TOTAL })
     cell_cursor: Array[u32] (Array[u32]{ 0 x GRID_TOTAL })
-    changed: Array[bool] (.{})
+    changed: Array[bool] (.new(SNAP_INIT_CAP))
 
     snap_lock: RwLock[FanSnapshot]
     slot_kill: atomic Array[u8] (Array[u8]{ 0 x SNAP_INIT_CAP })
@@ -898,21 +902,42 @@ class World {
         let p_idx: uint = 0
         while p_idx < NUM_PORTS {
             let il = udp.inboxes.get(p_idx) ! break
-            let batch: ?Array[NetEvent] = null
+            this.drain_buf.clear()
             lock il as box {
-                if box.events.length > 0 {
-                    batch = box.events.clone()
+                let bn = box.events.length
+                if bn > 0 {
+                    let bi: uint = 0
+                    while bi < bn {
+                        let e = box.events[bi]
+                        this.drain_buf.append(NetEvent {
+                            kind: e.kind
+                            conn: e.conn
+                            sock_idx: e.sock_idx
+                            session_id: e.session_id
+                            sin_addr: e.sin_addr
+                            sin_port: e.sin_port
+                            sync: e.sync
+                            op: e.op
+                            seq: e.seq
+                            dx: e.dx
+                            dy: e.dy
+                            arg0: e.arg0
+                            arg1: e.arg1
+                            text: e.text
+                        })
+                        bi++
+                    }
                     box.events.clear()
                 }
             }
-            if !isset(batch) {
+            let n = this.drain_buf.length
+            if n == 0 {
                 p_idx++
                 continue
             }
             let i: uint = 0
-            let n = batch.length
             while i < n {
-                let ev = batch.get(i) ! break
+                let ev = this.drain_buf[i]
                 if ev.kind == EV_OPEN {
                     this.pending.set(ev.conn, PendingConn {
                         sock_idx: ev.sock_idx
@@ -955,15 +980,17 @@ class World {
 
     fn sweep_pending() {
         if this.tick % TICK_HZ != 0 : return
-        let dead = Array[u32].new()
+        this.dead_pending.clear()
         each this.pending as pend, conn {
             if this.tick - pend.since_tick >= 5 * TICK_HZ {
                 pend.sync[SYNC_KILL] = 1
-                dead.append(conn)
+                this.dead_pending.append(conn)
             }
         }
-        each dead as c {
-            this.pending.remove(c)
+        let di: uint = 0
+        while di < this.dead_pending.length {
+            this.pending.remove(this.dead_pending[di])
+            di++
         }
     }
 
@@ -1906,9 +1933,11 @@ class World {
         this.boss_x = BOSS_HOME_X + (math.cos(t * 0.45) * 68.0).to(f32)
         this.boss_y = BOSS_HOME_Y + (math.sin(t * 0.65) * 34.0).to(f32)
 
-        // Collect fighters in arena (<= 440m) and spectators/nearby players (<= 700m)
-        let fighters = Array[Player]{}
-        let notify = Array[Player]{}
+        // Collect fighters in arena (<= 440m) and spectators/nearby players (<= 700m) using reused scratch buffers
+        let fighters = this.boss_fighters
+        let notify = this.boss_notify
+        fighters.clear()
+        notify.clear()
         let nearest: ?Player = null
         let nearest_d2: f32 = 1e18
         let n = this.players.length

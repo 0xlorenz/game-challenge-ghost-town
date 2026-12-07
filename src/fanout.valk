@@ -9,13 +9,15 @@ use valk.thread
 value GSO_MAX_SEGS (40)
 value SNAP_INIT_CAP (32768)
 
-// Per-slot state owned exclusively by one worker thread (zero sharing, zero locks)
+// Per-slot state owned exclusively by one worker thread (zero sharing, zero locks, zero per-tick GC allocs!)
 // vis entries are packed u64: (slot << 32) | id
 class WorkerSlot {
     player_id: u32 (0)
     vis: Array[u64] (.{})
     vis_new: Array[u64] (.{})
-    out: Deque[RelOut] (.{})
+    rel_metas: Array[RelMeta] (.{})
+    rel_head: uint (0)
+    rel_buf: ByteBuffer (.new(0))
     next_seq: u32 (1)
     out_bytes: uint (0)
 
@@ -23,7 +25,9 @@ class WorkerSlot {
         this.player_id = new_id
         this.vis.clear()
         this.vis_new.clear()
-        this.out.clear()
+        this.rel_metas.clear()
+        this.rel_head = 0
+        this.rel_buf.clear()
         this.next_seq = 1
         this.out_bytes = 0
     }
@@ -118,20 +122,22 @@ class FanSnapshot {
     }
 }
 
-// Thread-local worker scratch & owned slots (100% pure safe Valk stdlib)
+// Thread-local worker scratch & owned slots (pre-allocated for zero steady-state GC allocations!)
 class WorkerLocal {
     worker_id: uint
     num_workers: uint
-    slots: Array[WorkerSlot] (.{})
-    batches: Array[net.UdpSendBatch] (.{})
+    slots: Array[WorkerSlot] (.new(4096))
+    batches: Array[net.UdpSendBatch] (.new(NUM_PORTS))
 
-    stamp: Array[u64] (.{})
+    stamp: Array[u64] (Array[u64]{ 0 x SNAP_INIT_CAP })
     stamp_gen: u32 (0)
-    sends: Array[u32] (.{})       // stores GRID indices k (sequential in L1!)
-    enters: Array[u32] (.{})      // stores SLOT indices q
-    chat_from: Array[u32] (.{})
-    view_out: ByteBuffer (.new(1024))
-    bcast_chunks: Array[String] (.{})
+    sends: Array[u32] (.new(512))       // stores GRID indices k (sequential in L1!)
+    enters: Array[u32] (.new(256))      // stores SLOT indices q
+    chat_from: Array[u32] (.new(64))
+    view_out: ByteBuffer (.new(2048))
+    bcast_offs: Array[u32] (.new(16))
+    bcast_lens: Array[u16] (.new(16))
+    rel_compact: ByteBuffer (.new(4096))
     overflow_buf: ByteBuffer (.new(65536))
 
     static fn new(wid: uint, nworkers: uint) WorkerLocal {
@@ -154,11 +160,14 @@ class WorkerLocal {
         return this.slots.get(local_idx) ! panic("WorkerSlot range error")
     }
 
-    fn push_rel_str(ws: WorkerSlot, body: String) {
+    fn push_rel_slice(ws: WorkerSlot, body: local &[u8]) $inline {
+        let blen = body.length
         let seq = ws.next_seq
         ws.next_seq += 1
-        ws.out_bytes += body.bytes
-        ws.out.push_back(RelOut { seq: seq, body: body, sent_tick: NEVER_TICK })
+        let off = ws.rel_buf.length.to(u32)
+        ws.rel_buf.write(body)
+        ws.out_bytes += blen
+        ws.rel_metas.append(RelMeta { seq: seq, off: off, len: blen.to(u16), sent_tick: NEVER_TICK })
     }
 
     fn queue_reliable_slice(ws: WorkerSlot, view: local &[u8]) {
@@ -170,18 +179,19 @@ class WorkerLocal {
             let flen = 2 + slice_u16_le(view, p).to(uint)
             if p + flen > total : break
             if p + flen - start > REL_MAX && p > start {
-                this.push_rel_str(ws, view.view(start, p - start).to_string())
+                this.push_rel_slice(ws, view.view(start, p - start))
                 start = p
             }
             p += flen
         }
         if p > start {
-            this.push_rel_str(ws, view.view(start, p - start).to_string())
+            this.push_rel_slice(ws, view.view(start, p - start))
         }
     }
 
     fn build_bcast_chunks_slice(view: local &[u8]) {
-        this.bcast_chunks.clear()
+        this.bcast_offs.clear()
+        this.bcast_lens.clear()
         let total = view.length
         if total == 0 : return
         let start: uint = 0
@@ -190,17 +200,19 @@ class WorkerLocal {
             let flen = 2 + slice_u16_le(view, p).to(uint)
             if p + flen > total : break
             if p + flen - start > REL_MAX && p > start {
-                this.bcast_chunks.append(view.view(start, p - start).to_string())
+                this.bcast_offs.append(start.to(u32))
+                this.bcast_lens.append((p - start).to(u16))
                 start = p
             }
             p += flen
         }
         if p > start {
-            this.bcast_chunks.append(view.view(start, p - start).to_string())
+            this.bcast_offs.append(start.to(u32))
+            this.bcast_lens.append((p - start).to(u16))
         }
     }
 
-    // Zero-double-copy direct-to-GSO packer: streams S_STATE via non-atomic slice memcpy!
+    // Zero-double-copy, zero-allocation direct-to-GSO packer: streams S_STATE & reliable frames straight from ByteBuffers!
     fn pack_and_send(
         tick: u32,
         v: uint,
@@ -217,26 +229,51 @@ class WorkerLocal {
         flags: u8,
         layer: u8,
         ev_slice: local &[u8],
+        bcast_slice: local &[u8],
         recs_slice: local &[u8],
         sender: atomic net.UdpSender,
         slot_kill: atomic Array[u8]
     ) {
-        // Free acked reliable messages
-        while !ws.out.is_empty() {
-            let front = ws.out.peek_front() ! break
+        // Free acked reliable messages (O(1) reset to zero when fully acked — zero heap churn!)
+        while ws.rel_head < ws.rel_metas.length {
+            let front = ws.rel_metas[ws.rel_head]
             if front.seq >= ack : break
-            ws.out.pop_front() ! break
-            ws.out_bytes -= front.body.bytes
+            ws.out_bytes -= front.len.to(uint)
+            ws.rel_head += 1
+        }
+        if ws.rel_head >= ws.rel_metas.length {
+            ws.rel_metas.clear()
+            ws.rel_buf.clear()
+            ws.rel_head = 0
+        } else if ws.rel_head >= 32 && ws.rel_buf.length > 4096 {
+            // Compact live tail in-place using worker scratch buffer (rare slow-client path)
+            this.rel_compact.clear()
+            let src_len = ws.rel_metas.length
+            let wi: uint = 0
+            let ri = ws.rel_head
+            while ri < src_len {
+                let m = ws.rel_metas[ri]
+                let new_off = this.rel_compact.length.to(u32)
+                this.rel_compact.write(ws.rel_buf.view(m.off.to(uint), m.len.to(uint)))
+                ws.rel_metas[wi] = RelMeta { seq: m.seq, off: new_off, len: m.len, sent_tick: m.sent_tick }
+                wi++
+                ri++
+            }
+            while ws.rel_metas.length > wi : ws.rel_metas.pop_last() _
+            ws.rel_head = 0
+            ws.rel_buf.clear()
+            ws.rel_buf.write(this.rel_compact.view(0, this.rel_compact.length))
         }
 
-        // Queue this tick's reliable frames: own events -> shared bcast -> view_out
+        // Queue this tick's reliable frames: own events -> shared bcast -> view_out (zero String allocs!)
         if ev_slice.length > 0 {
             this.queue_reliable_slice(ws, ev_slice)
         }
         let bi: uint = 0
-        while bi < this.bcast_chunks.length {
-            let s = this.bcast_chunks.get(bi) ! break
-            this.push_rel_str(ws, s)
+        while bi < this.bcast_offs.length {
+            let boff = this.bcast_offs[bi].to(uint)
+            let blen = this.bcast_lens[bi].to(uint)
+            this.push_rel_slice(ws, bcast_slice.view(boff, blen))
             bi++
         }
         if this.view_out.length > 0 {
@@ -270,13 +307,13 @@ class WorkerLocal {
         nrel = 0
         segs = 1
 
-        // 1. Pack due reliable messages
-        let oi: uint = 0
-        let olen = ws.out.length
+        // 1. Pack due reliable messages straight from ws.rel_buf
+        let oi = ws.rel_head
+        let olen = ws.rel_metas.length
         while oi < olen {
-            let m = ws.out.get(oi) ! break
+            let m = ws.rel_metas[oi]
             if m.sent_tick == NEVER_TICK || (tick - m.sent_tick) >= RESEND_TICKS {
-                let blen = m.body.bytes
+                let blen = m.len.to(uint)
                 let used = buf.length - seg_start
                 let room = DGRAM_MAX - used
                 if REL_HDR + blen > room && used > DATA_HDR {
@@ -298,10 +335,10 @@ class WorkerLocal {
                     segs += 1
                 }
                 buf.write_u32_le(m.seq)
-                buf.write_u16_le(blen.to(u16))
-                buf.write(m.body)
+                buf.write_u16_le(m.len)
+                buf.write(ws.rel_buf.view(m.off.to(uint), blen))
                 nrel += 1
-                m.sent_tick = tick
+                ws.rel_metas[oi] = RelMeta { seq: m.seq, off: m.off, len: m.len, sent_tick: tick }
             }
             oi++
         }
@@ -414,7 +451,8 @@ fn fan_worker_tick(sl: core.RwLock[FanSnapshot], wl: WorkerLocal, slot_kill: ato
         while wl.stamp.length < n {
             wl.stamp.append(0)
         }
-        wl.build_bcast_chunks_slice(snap.bcast.view(0, snap.bcast_len))
+        let bcast_slice = snap.bcast.view(0, snap.bcast_len)
+        wl.build_bcast_chunks_slice(bcast_slice)
 
         let tick = snap.tick
         let cell_start = snap.cell_start
@@ -642,6 +680,7 @@ fn fan_worker_tick(sl: core.RwLock[FanSnapshot], wl: WorkerLocal, slot_kill: ato
                 s_flags[v],
                 s_layer[v],
                 ev_slice,
+                bcast_slice,
                 recs_slice,
                 sender,
                 slot_kill

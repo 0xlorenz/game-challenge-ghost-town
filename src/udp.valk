@@ -40,8 +40,8 @@ value SYNC_ACK (0)
 value SYNC_RECV_NEXT (1)
 value SYNC_KILL (2)
 
-// Transferable event record between IO thread and World
-class NetEvent {
+// Inline value-type event record between IO thread and World (zero heap allocations per packet!)
+struct NetEvent {
     kind: u8 (0)
     conn: u32 (0)
     sock_idx: u8 (0)
@@ -57,35 +57,18 @@ class NetEvent {
     arg0: u8 (0)
     arg1: u8 (0)
     text: String ("")
-
-    + fn clone() SELF {
-        return SELF {
-            kind: this.kind
-            conn: this.conn
-            sock_idx: this.sock_idx
-            session_id: this.session_id
-            sin_addr: this.sin_addr
-            sin_port: this.sin_port
-            sync: this.sync
-            op: this.op
-            seq: this.seq
-            dx: this.dx
-            dy: this.dy
-            arg0: this.arg0
-            arg1: this.arg1
-            text: this.text
-        }
-    }
 }
 
-class RelOut {
+// Inline reliable-message metadata (payload bytes live in per-slot ByteBuffer — zero GC allocations!)
+struct RelMeta {
     seq: u32 (0)
-    body: String ("")
+    off: u32 (0)
+    len: u16 (0)
     sent_tick: u32 (NEVER_TICK)
 }
 
 class IoInbox {
-    events: Array[NetEvent] (.{})
+    events: Array[NetEvent] (.new(512))
 }
 
 class SenderHolder {
@@ -120,7 +103,8 @@ class IoPortWorker {
     cur_tick_gen: u32 (1)
     local_seq: u32 (1)
     sessions: HashMap[u64, PortSession] (.new(2048))
-    local_inbox: Array[NetEvent] (.{})
+    local_inbox: Array[NetEvent] (.new(512))
+    dead_buf: Array[PortSession] (.new(64))
     reply_buf: ByteBuffer (.new(32))
     empty_sync: atomic Array[u32] (Array[u32]{ 0, 0, 0 })
 
@@ -356,17 +340,20 @@ class IoPortWorker {
                 }
             }
 
-            // Sweep idle or worker-killed sessions every 500 ms (10x less HashMap churn!)
+            // Sweep idle or worker-killed sessions every 500 ms (reused scratch buffer, zero allocs!)
             if now_ms - this.last_sweep_ms >= 500 {
                 this.last_sweep_ms = now_ms
-                let dead = Array[PortSession].new()
+                this.dead_buf.clear()
                 each this.sessions as sess {
                     if sess.sync[SYNC_KILL] != 0 || (now_ms - sess.last_rx_ms > IDLE_TIMEOUT_MS) {
-                        dead.append(sess)
+                        this.dead_buf.append(sess)
                     }
                 }
-                each dead as sess {
+                let di: uint = 0
+                while di < this.dead_buf.length {
+                    let sess = this.dead_buf.get(di) ! break
                     this.close_session(sess, true)
+                    di++
                 }
             }
 
