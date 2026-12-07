@@ -3123,7 +3123,7 @@ function loop(now) {
     const rf = rifts[i];
     if (Math.abs(rf.x - me.rx) < viewW + rf.r + 120 && Math.abs(rf.y - me.ry) < viewH + rf.r + 120) {
       const left = fmtTimeLeft(rf.expiresTick - me.tick);
-      drawGiantRift(rf.x, rf.y, `GIANT HELL-RIFT #${i + 1}`, t, rf.r, `3× PLASMA • CLOSES IN ${left}`);
+      drawGiantRift(rf.x, rf.y, `GIANT HELL-RIFT #${i + 1}`, t, rf.r, `3× ECTOPLASM • CLOSES IN ${left}`);
     }
   }
 
