@@ -2657,9 +2657,13 @@ function drawPlayer(x, y, name, flags, isMe, t, chatText, now) {
   ctx.restore();
 
   ctx.globalAlpha = 1;
+  const selfHeartRows = isMe && prof.maxHp > 5 ? 2 : 1;
   if (isMe) {
     drawSelfVitals(now, t);
-    if (hasCrown) drawCrownIcon(0, -34 + Math.sin(t * 4) * 1.4, 1.05);
+    if (hasCrown) {
+      const crownBaseY = selfHeartRows > 1 ? -46 : -36;
+      drawCrownIcon(0, crownBaseY + Math.sin(t * 4) * 1.4, 1.05);
+    }
   } else {
     ctx.font = '600 8px Inter, sans-serif';
     ctx.textAlign = 'center';
@@ -2669,7 +2673,9 @@ function drawPlayer(x, y, name, flags, isMe, t, chatText, now) {
   }
 
   if (chatText) {
-    const cy = isMe ? (hasCrown ? -54 : -44) : (hasCrown ? -48 : -37);
+    const cy = isMe
+      ? (hasCrown ? (selfHeartRows > 1 ? -68 : -58) : (selfHeartRows > 1 ? -53 : -44))
+      : (hasCrown ? -48 : -37);
     ctx.font = '600 8.5px Inter, sans-serif';
     const tw = Math.min(140, ctx.measureText(chatText).width + 12);
     ctx.fillStyle = 'rgba(12,14,24,0.92)';
