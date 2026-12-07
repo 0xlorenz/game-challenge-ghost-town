@@ -77,6 +77,7 @@ class SenderHolder {
 
 // Per-port IO thread state (owned exclusively by its OS thread)
 class PortSession {
+    local_idx: u16 (0)
     conn: u32 (0)
     session_id: u32 (0)
     addr_key: u64 (0)
@@ -84,6 +85,7 @@ class PortSession {
     sin_port: u16 (0)
     nonce: u64 (0)
     last_rx_ms: uint (0)
+    last_ack: u32 (1)
     tick_gen: u32 (0)
     tick_msgs: u32 (0)
     tick_bytes: uint (0)
@@ -103,6 +105,8 @@ class IoPortWorker {
     cur_tick_gen: u32 (1)
     local_seq: u32 (1)
     sessions: HashMap[u64, PortSession] (.new(2048))
+    session_arr: Array[?PortSession] (.new(2048))
+    free_sidx: Array[u16] (.new(256))
     local_inbox: Array[NetEvent] (.new(512))
     dead_buf: Array[PortSession] (.new(64))
     reply_buf: ByteBuffer (.new(32))
@@ -124,6 +128,11 @@ class IoPortWorker {
 
     fn close_session(sess: PortSession, say_bye: bool) {
         this.sessions.remove(sess.addr_key)
+        let sidx = sess.local_idx.to(uint)
+        if sidx < this.session_arr.length {
+            this.session_arr[sidx] = null
+            this.free_sidx.append(sess.local_idx)
+        }
         sess.sync[SYNC_KILL] = 1
         if say_bye {
             this.reply_buf.clear()
@@ -139,6 +148,86 @@ class IoPortWorker {
         if len == 0 : return
         let addr_key = (sin_addr.to(u64) << 16) | sin_port.to(u64)
         let kind = data[0]
+
+        if kind == K_DATA {
+            if len < DATA_HDR : return
+            let sid = slice_u32_le(data, 1)
+            let sidx = (sid & 0xFFFF).to(uint)
+            if sidx >= this.session_arr.length : return
+            let sess = this.session_arr[sidx]
+            if !isset(sess) || sess.session_id != sid || sess.addr_key != addr_key : return
+
+            let ack = slice_u32_le(data, 5)
+            let nrel = slice_u16_le(data, 19).to(uint)
+            sess.last_rx_ms = now_ms
+            if sess.tick_gen != this.cur_tick_gen {
+                sess.tick_gen = this.cur_tick_gen
+                sess.tick_msgs = 0
+                sess.tick_bytes = 0
+            }
+            sess.tick_bytes += len
+
+            // Validate reliable message bounds first
+            let p: uint = DATA_HDR
+            let idx: uint = 0
+            while idx < nrel {
+                if len < p + REL_HDR : return
+                let rlen = slice_u16_le(data, p + 4).to(uint)
+                p += REL_HDR
+                if len < p + rlen : return
+                p += rlen
+                idx++
+            }
+
+            if ack > sess.last_ack {
+                sess.last_ack = ack
+                sess.sync[SYNC_ACK] = ack
+            }
+
+            let ok = sess.tick_bytes <= MAX_BYTES_PER_TICK
+            let count: u32 = 0
+            if nrel > 0 {
+                p = DATA_HDR
+                idx = 0
+                while idx < nrel {
+                    let seq = slice_u32_le(data, p)
+                    let rlen = slice_u16_le(data, p + 4).to(uint)
+                    p += REL_HDR
+                    let body = data.view(p, rlen)
+                    p += rlen
+
+                    if seq >= sess.recv_next {
+                        if seq > sess.recv_next {
+                            if sess.ooo.length < 64 && !sess.ooo.has(seq) {
+                                sess.ooo.set(seq, body.to_string())
+                            }
+                        } else {
+                            let delivered, n_msgs = this.deliver_frames(body, sess.conn)
+                            if !delivered : ok = false
+                            count += n_msgs
+                            sess.recv_next += 1
+                            if sess.ooo.length > 0 {
+                                while true {
+                                    let next_s = sess.ooo.get(sess.recv_next) ! break
+                                    sess.ooo.remove(sess.recv_next)
+                                    let d2, n2 = this.deliver_frames(next_s, sess.conn)
+                                    if !d2 : ok = false
+                                    count += n2
+                                    sess.recv_next += 1
+                                }
+                            }
+                            sess.sync[SYNC_RECV_NEXT] = sess.recv_next
+                        }
+                    }
+                    idx++
+                }
+            }
+            sess.tick_msgs += count
+            if !ok || sess.tick_msgs > MAX_MSGS_PER_TICK {
+                this.close_session(sess, true)
+            }
+            return
+        }
 
         if kind == K_HELLO {
             if len < HELLO_MIN : return
@@ -173,11 +262,22 @@ class IoPortWorker {
                 }
                 this.close_session(existing, false)
             }
+            let sidx_u16: u16 = 0
+            let popped = this.free_sidx.pop_last() !? 0xFFFF
+            if popped != 0xFFFF {
+                sidx_u16 = popped
+            } else {
+                if this.session_arr.length >= 65535 : return
+                sidx_u16 = this.session_arr.length.to(u16)
+                this.session_arr.append(null)
+            }
             let conn = (this.local_seq << 4) | this.sock_idx.to(u32)
             this.local_seq += 1
-            let sid = (this.cookie(addr_key, nonce, 0xFFFFFFFFFFFFFFFF).to(u32)) | 1
+            let tag = ((this.cookie(addr_key, nonce, 0xFFFFFFFFFFFFFFFF).to(u32)) & 0xFFFF) | 1
+            let sid = (tag << 16) | sidx_u16.to(u32)
             let s_sync: atomic Array[u32] = Array[u32]{ 1, 1, 0 }
             let sess = PortSession {
+                local_idx: sidx_u16
                 conn: conn
                 session_id: sid
                 addr_key: addr_key
@@ -187,6 +287,7 @@ class IoPortWorker {
                 last_rx_ms: now_ms
                 sync: s_sync
             }
+            this.session_arr[sidx_u16.to(uint)] = sess
             this.sessions.set(addr_key, sess)
             this.local_inbox.append(NetEvent {
                 kind: EV_OPEN
@@ -209,80 +310,13 @@ class IoPortWorker {
         if kind == K_BYE {
             if len < 5 : return
             let sid = slice_u32_le(data, 1)
-            let sess = this.sessions.get(addr_key) ! return
-            if sess.session_id == sid {
+            let sidx = (sid & 0xFFFF).to(uint)
+            if sidx >= this.session_arr.length : return
+            let sess = this.session_arr[sidx]
+            if isset(sess) && sess.session_id == sid && sess.addr_key == addr_key {
                 this.close_session(sess, false)
             }
             return
-        }
-
-        if kind == K_DATA {
-            if len < DATA_HDR : return
-            let sid = slice_u32_le(data, 1)
-            let ack = slice_u32_le(data, 5)
-            let nrel = slice_u16_le(data, 19).to(uint)
-            let sess = this.sessions.get(addr_key) ! return
-            if sess.session_id != sid : return
-            sess.last_rx_ms = now_ms
-            if sess.tick_gen != this.cur_tick_gen {
-                sess.tick_gen = this.cur_tick_gen
-                sess.tick_msgs = 0
-                sess.tick_bytes = 0
-            }
-            sess.tick_bytes += len
-
-            // Validate reliable message bounds first
-            let p: uint = DATA_HDR
-            let idx: uint = 0
-            while idx < nrel {
-                if len < p + REL_HDR : return
-                let rlen = slice_u16_le(data, p + 4).to(uint)
-                p += REL_HDR
-                if len < p + rlen : return
-                p += rlen
-                idx++
-            }
-
-            if ack > sess.sync[SYNC_ACK] : sess.sync[SYNC_ACK] = ack
-
-            let ok = sess.tick_bytes <= MAX_BYTES_PER_TICK
-            let count: u32 = 0
-            p = DATA_HDR
-            idx = 0
-            while idx < nrel {
-                let seq = slice_u32_le(data, p)
-                let rlen = slice_u16_le(data, p + 4).to(uint)
-                p += REL_HDR
-                let body = data.view(p, rlen)
-                p += rlen
-
-                if seq >= sess.recv_next {
-                    if seq > sess.recv_next {
-                        if sess.ooo.length < 64 && !sess.ooo.has(seq) {
-                            sess.ooo.set(seq, body.to_string())
-                        }
-                    } else {
-                        let delivered, n_msgs = this.deliver_frames(body, sess.conn)
-                        if !delivered : ok = false
-                        count += n_msgs
-                        sess.recv_next += 1
-                        while true {
-                            let next_s = sess.ooo.get(sess.recv_next) ! break
-                            sess.ooo.remove(sess.recv_next)
-                            let d2, n2 = this.deliver_frames(next_s, sess.conn)
-                            if !d2 : ok = false
-                            count += n2
-                            sess.recv_next += 1
-                        }
-                        sess.sync[SYNC_RECV_NEXT] = sess.recv_next
-                    }
-                }
-                idx++
-            }
-            sess.tick_msgs += count
-            if !ok || sess.tick_msgs > MAX_MSGS_PER_TICK {
-                this.close_session(sess, true)
-            }
         }
     }
 
@@ -297,7 +331,7 @@ class IoPortWorker {
             let op = body[p + 2]
             let payload = body.view(p + 3, flen - 1)
             let msg = parse_client_frame(op, payload)
-            if !isset(msg) : return (false, count)
+            if msg.op == 0 : return (false, count)
             count += 1
             if op < EXT_FIRST || op == C_DEPOSIT || op == C_BUY_UPGRADE || op == C_CHAT || op == C_TRAP || op == C_CHEST || op == C_TETHER {
                 this.local_inbox.append(NetEvent {
@@ -319,7 +353,7 @@ class IoPortWorker {
     }
 
     fn run() {
-        let batch = net.UdpRecvBatch.new(128, 2048)
+        let batch = net.UdpRecvBatch.new(256, 2048)
         while true {
             // O(1) per-tick rate-limit reset (zero 30k-session HashMap walks!)
             if this.flush_flag[0] != 0 {
@@ -340,14 +374,20 @@ class IoPortWorker {
                 }
             }
 
-            // Sweep idle or worker-killed sessions every 500 ms (reused scratch buffer, zero allocs!)
+            // Sweep idle or worker-killed sessions every 500 ms sequentially (zero HashMap walk!)
             if now_ms - this.last_sweep_ms >= 500 {
                 this.last_sweep_ms = now_ms
                 this.dead_buf.clear()
-                each this.sessions as sess {
-                    if sess.sync[SYNC_KILL] != 0 || (now_ms - sess.last_rx_ms > IDLE_TIMEOUT_MS) {
-                        this.dead_buf.append(sess)
+                let si: uint = 0
+                let slen = this.session_arr.length
+                while si < slen {
+                    let sess = this.session_arr[si]
+                    if isset(sess) {
+                        if sess.sync[SYNC_KILL] != 0 || (now_ms - sess.last_rx_ms > IDLE_TIMEOUT_MS) {
+                            this.dead_buf.append(sess)
+                        }
                     }
+                    si++
                 }
                 let di: uint = 0
                 while di < this.dead_buf.length {

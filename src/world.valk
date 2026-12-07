@@ -3,13 +3,18 @@
 use valk.math
 use valk.time
 
-value GRID_CELL (50.0)
-value GRID_DIM (200)
-value GRID_TOTAL (40000)
+value GRID_CELL (25.0)
+value GRID_DIM (400)
+value GRID_TOTAL (160000)
 
 value FL_CHANGED (1)
 value FL_DUE (2)
 value FL_CHAT (4)
+
+struct DelayedFree {
+    slot: uint
+    ready_tick: u32
+}
 
 value PORTAL_INTERACT_R (180.0)
 value PORTAL_SANCTUARY_R (180.0)
@@ -736,8 +741,12 @@ class World {
 
     players: Array[?Player] (.new(SNAP_INIT_CAP))
     free_slots: Array[uint] (.new(1024))
+    delayed_free: Array[DelayedFree] (.new(256))
+    delayed_free_head: uint (0)
     next_id: u32 (1)
     online: uint (0)
+    max_join_tick: u32 (0)
+    last_respawn_tick: u32 (NEVER_TICK)
 
     conn_slot: HashMap[u32, uint] (.{})
     pending: HashMap[u32, PendingConn] (.{})
@@ -746,10 +755,13 @@ class World {
 
     cell_count: Array[u32] (Array[u32]{ 0 x GRID_TOTAL })
     cell_cursor: Array[u32] (Array[u32]{ 0 x GRID_TOTAL })
-    changed: Array[bool] (.new(SNAP_INIT_CAP))
+    slot_cell: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
+    port_count: Array[u32] (Array[u32]{ 0 x NUM_PORTS })
+    port_cursor: Array[u32] (Array[u32]{ 0 x NUM_PORTS })
 
     snap_lock: RwLock[FanSnapshot]
     slot_kill: atomic Array[u8] (Array[u8]{ 0 x SNAP_INIT_CAP })
+    any_kill: atomic Array[u8] (Array[u8]{ 0 })
     all_events_len: uint (0)
     all_chats_len: uint (0)
     has_chats: bool (false)
@@ -1002,7 +1014,7 @@ class World {
         } else {
             slot = this.players.length
             this.players.append(null)
-            this.changed.append(false)
+            while this.slot_cell.length <= slot : this.slot_cell.append(0)
             this.ensure_slot_arrays(slot + 1)
         }
 
@@ -1066,7 +1078,9 @@ class World {
             s.slot_sid[slot] = pend.session_id
             s.slot_addr[slot] = pend.sin_addr
             s.slot_port[slot] = pend.sin_port
+            s.slot_join_tick[slot] = this.tick
         }
+        this.max_join_tick = this.tick
         this.slot_kill[slot] = 0
 
         write_welcome(p.events, id, this.tick, sx, sy, name)
@@ -1091,7 +1105,7 @@ class World {
             s.slot_chat_len[slot] = 0
         }
         this.slot_kill[slot] = 0
-        this.free_slots.append(slot)
+        this.delayed_free.append(DelayedFree { slot: slot, ready_tick: this.tick + 5 })
         this.online -= 1
     }
 
@@ -1446,6 +1460,7 @@ class World {
         }
         p.x = rx
         p.y = ry
+        this.last_respawn_tick = this.tick
         p.layer = 0
         p.dir_x = 0.0
         p.dir_y = 0.0
@@ -1911,7 +1926,7 @@ class World {
         }
     }
 
-    fn step_boss(tick: u32) {
+    fn step_boss(tick: u32, nearest: ?Player) {
         if !this.boss_alive {
             if tick >= this.boss_respawn_tick {
                 this.boss_alive = true
@@ -1928,41 +1943,8 @@ class World {
             return
         }
 
-        // Smooth shared floating patrol inside the Top-Center Crown Citadel
-        let t = tick.to(f64) * 0.05
-        this.boss_x = BOSS_HOME_X + (math.cos(t * 0.45) * 68.0).to(f32)
-        this.boss_y = BOSS_HOME_Y + (math.sin(t * 0.65) * 34.0).to(f32)
-
-        // Collect fighters in arena (<= 440m) and spectators/nearby players (<= 700m) using reused scratch buffers
         let fighters = this.boss_fighters
         let notify = this.boss_notify
-        fighters.clear()
-        notify.clear()
-        let nearest: ?Player = null
-        let nearest_d2: f32 = 1e18
-        let n = this.players.length
-        let i: uint = 0
-        while i < n {
-            let pl = this.players.get(i) !? null
-            if isset(pl) && pl.layer == 0 {
-                let dx = pl.x - this.boss_x
-                let dy = pl.y - this.boss_y
-                if dx >= -BOSS_NOTIFY_R && dx <= BOSS_NOTIFY_R && dy >= -BOSS_NOTIFY_R && dy <= BOSS_NOTIFY_R {
-                    let d2 = dx * dx + dy * dy
-                    if d2 <= BOSS_NOTIFY_R * BOSS_NOTIFY_R {
-                        notify.append(pl)
-                        if pl.active_hunter && d2 <= BOSS_ARENA_R * BOSS_ARENA_R {
-                            fighters.append(pl)
-                            if d2 < nearest_d2 {
-                                nearest_d2 = d2
-                                nearest = pl
-                            }
-                        }
-                    }
-                }
-            }
-            i++
-        }
 
         // Shared Boss Attack Patterns (broadcast identically to every player in the arena!)
         if fighters.length > 0 {
@@ -2098,9 +2080,29 @@ class World {
         let heal_tick = (tick % 40) == 0
         let n = this.players.length
         let map = this.map
+
+        let boss_live = this.boss_alive
+        let bx: f32 = this.boss_x
+        let by: f32 = this.boss_y
+        if boss_live {
+            let bt = tick.to(f64) * 0.05
+            bx = BOSS_HOME_X + (math.cos(bt * 0.45) * 68.0).to(f32)
+            by = BOSS_HOME_Y + (math.sin(bt * 0.65) * 34.0).to(f32)
+            this.boss_x = bx
+            this.boss_y = by
+            this.boss_fighters.clear()
+            this.boss_notify.clear()
+        }
+        let boss_max_y = by + BOSS_NOTIFY_R
+        let boss_nearest: ?Player = null
+        let boss_nearest_d2: f32 = 1e18
+        let boss_notify_r2 = BOSS_NOTIFY_R * BOSS_NOTIFY_R
+        let boss_arena_r2 = BOSS_ARENA_R * BOSS_ARENA_R
+
+        let players_v = this.players.view(0, n)
         let i: uint = 0
         while i < n {
-            let p = this.players.get(i) !? null
+            let p = players_v[i]
             if isset(p) {
                 if p.dir_x != 0.0 || p.dir_y != 0.0 {
                     let nx, ny = map.step_terrain(p.x, p.y, p.dir_x, p.dir_y, p.layer)
@@ -2134,112 +2136,165 @@ class World {
                     }
                 }
                 p.flags = p.compute_flags(tick)
+                if boss_live && p.layer == 0 && p.y <= boss_max_y {
+                    let dx = p.x - bx
+                    let dy = p.y - by
+                    if dx >= -BOSS_NOTIFY_R && dx <= BOSS_NOTIFY_R && dy >= -BOSS_NOTIFY_R && dy <= BOSS_NOTIFY_R {
+                        let d2 = dx * dx + dy * dy
+                        if d2 <= boss_notify_r2 {
+                            this.boss_notify.append(p)
+                            if p.active_hunter && d2 <= boss_arena_r2 {
+                                this.boss_fighters.append(p)
+                                if d2 < boss_nearest_d2 {
+                                    boss_nearest_d2 = d2
+                                    boss_nearest = p
+                                }
+                            }
+                        }
+                    }
+                }
             }
             i++
         }
-        this.step_boss(tick)
+        this.step_boss(tick, boss_nearest)
     }
 
     fn build_grid_and_snapshot() {
         let n = this.players.length
         this.ensure_slot_arrays(n)
+        while this.slot_cell.length < n : this.slot_cell.append(0)
         this.all_events_len = 0
         this.cell_count.set_all(0)
+        this.port_count.set_all(0)
+
+        let cc = this.cell_count.view(0, GRID_TOTAL)
+        let cur = this.cell_cursor.view(0, GRID_TOTAL)
+        let scell = this.slot_cell.view(0, n)
+        let pc = this.port_count.view(0, NUM_PORTS)
+        let pcur = this.port_cursor.view(0, NUM_PORTS)
 
         lock mut this.snap_lock as s {
+            let s_alive = s.slot_alive.view(0, n)
+            let s_id = s.slot_id.view(0, n)
+            let s_x = s.slot_x.view(0, n)
+            let s_y = s.slot_y.view(0, n)
+            let s_flags = s.slot_flags.view(0, n)
+            let s_layer = s.slot_layer.view(0, n)
+            let s_move_seq = s.slot_move_seq.view(0, n)
+            let s_sock = s.slot_sock.view(0, n)
+            let s_ack = s.slot_ack.view(0, n)
+            let s_recv_next = s.slot_recv_next.view(0, n)
+            let s_ev_off = s.slot_ev_off.view(0, n)
+            let s_ev_len = s.slot_ev_len.view(0, n)
+
+            let players_v = this.players.view(0, n)
             let total_alive: uint = 0
             let i: uint = 0
             while i < n {
-                let p = this.players.get(i) !? null
+                let p = players_v[i]
                 if isset(p) && p.sync[SYNC_KILL] == 0 {
-                    s.slot_alive[i] = 1
-                    s.slot_id[i] = p.id
-                    s.slot_x[i] = p.x
-                    s.slot_y[i] = p.y
-                    s.slot_flags[i] = p.flags
-                    s.slot_layer[i] = p.layer
-                    s.slot_move_seq[i] = p.move_seq
-                    s.slot_ack[i] = p.sync[SYNC_ACK]
-                    s.slot_recv_next[i] = p.sync[SYNC_RECV_NEXT]
-                    this.slot_kill[i] = 0
+                    s_alive[i] = 1
+                    s_id[i] = p.id
+                    s_x[i] = p.x
+                    s_y[i] = p.y
+                    s_flags[i] = p.flags
+                    s_layer[i] = p.layer
+                    s_move_seq[i] = p.move_seq
+                    s_ack[i] = p.sync[SYNC_ACK]
+                    s_recv_next[i] = p.sync[SYNC_RECV_NEXT]
 
                     let ev_len = p.events.length
                     if ev_len > 0 {
                         let ev_off = this.all_events_len
                         while s.all_events.length < ev_off + ev_len : s.all_events.append(0)
+                        let ev_dst = s.all_events.view(ev_off, ev_len)
+                        let ev_src = p.events.view(0, ev_len)
                         let ej: uint = 0
                         while ej < ev_len {
-                            s.all_events[ev_off + ej] = p.events[ej]
+                            ev_dst[ej] = ev_src[ej]
                             ej++
                         }
-                        s.slot_ev_off[i] = ev_off
-                        s.slot_ev_len[i] = ev_len
+                        s_ev_off[i] = ev_off
+                        s_ev_len[i] = ev_len
                         this.all_events_len = ev_off + ev_len
                         p.events.clear()
                     } else {
-                        s.slot_ev_off[i] = 0
-                        s.slot_ev_len[i] = 0
+                        s_ev_off[i] = 0
+                        s_ev_len[i] = 0
                     }
-
-                    let ch = p.flags != p.prev_flags
-                    this.changed.set(i, ch) _
-                    p.prev_flags = p.flags
 
                     let cx = cell_coord(p.x)
                     let cy = cell_coord(p.y)
                     let cell = cy * GRID_DIM + cx
-                    let prev_cnt = this.cell_count.get(cell) !? 0
-                    this.cell_count.set(cell, prev_cnt + 1) _
+                    scell[i] = cell.to(u32)
+                    cc[cell] = cc[cell] + 1
+
+                    let sk = s_sock[i].to(uint)
+                    pc[sk] = pc[sk] + 1
                     total_alive += 1
                 } else {
-                    s.slot_alive[i] = 0
+                    s_alive[i] = 0
                 }
                 i++
             }
 
+            let cstart = s.cell_start.view(0, GRID_TOTAL + 1)
             let sum: u32 = 0
             let c: uint = 0
             while c < GRID_TOTAL {
-                s.cell_start[c] = sum
-                this.cell_cursor.set(c, sum) _
-                sum += this.cell_count.get(c) !? 0
+                cstart[c] = sum
+                cur[c] = sum
+                sum += cc[c]
                 c++
             }
-            s.cell_start[GRID_TOTAL] = sum
+            cstart[GRID_TOTAL] = sum
+
+            let pstart = s.port_start.view(0, NUM_PORTS + 1)
+            let psum: u32 = 0
+            let pi: uint = 0
+            while pi < NUM_PORTS {
+                pstart[pi] = psum
+                pcur[pi] = psum
+                psum += pc[pi]
+                pi++
+            }
+            pstart[NUM_PORTS] = psum
 
             s.ensure_grid_cap(total_alive)
+
+            let g_slots = s.grid_slots.view(0, total_alive)
+            let g_px = s.grid_px.view(0, total_alive)
+            let g_py = s.grid_py.view(0, total_alive)
+            let g_recs = s.recs.view(0, total_alive * STATE_RECORD_SIZE)
+            let p_slots = s.port_slots.view(0, total_alive)
 
             let tick = this.tick
             i = 0
             while i < n {
-                if s.slot_alive[i] != 0 {
-                    let px = s.slot_x[i]
-                    let py = s.slot_y[i]
-                    let pid = s.slot_id[i]
-                    let pflags = s.slot_flags[i]
-                    let cx = cell_coord(px)
-                    let cy = cell_coord(py)
-                    let cell = cy * GRID_DIM + cx
-                    let dst = (this.cell_cursor.get(cell) !? 0).to(uint)
-                    this.cell_cursor.set(cell, (dst + 1).to(u32)) _
+                if s_alive[i] != 0 {
+                    let px = s_x[i]
+                    let py = s_y[i]
+                    let pid = s_id[i]
+                    let pflags = s_flags[i]
+                    let cell = scell[i].to(uint)
+                    let dst = cur[cell].to(uint)
+                    cur[cell] = (dst + 1).to(u32)
 
-                    s.grid_slots[dst] = i.to(u32)
-                    s.grid_px[dst] = px
-                    s.grid_py[dst] = py
-                    s.grid_id[dst] = pid
-                    let fl: u8 = 0
-                    let ch = this.changed.get(i) !? false
-                    if ch : fl |= FL_CHANGED
-                    if (tick + pid) % FAR_EVERY == 0 : fl |= FL_DUE
-                    if s.slot_chat_len[i] > 0 : fl |= FL_CHAT
-                    s.grid_fl[dst] = fl
+                    g_slots[dst] = i.to(u32)
+                    g_px[dst] = px
+                    g_py[dst] = py
 
-                    // Store 13-byte STATE records in GRID ORDER for 100% sequential L1 streaming!
+                    // Store 13-byte STATE records in GRID ORDER for 100% sequential L1/bulk-memcpy streaming!
                     let roff = dst * STATE_RECORD_SIZE
-                    slice_wr_u32_le(s.recs, roff, pid)
-                    slice_wr_u32_le(s.recs, roff + 4, px.to_bits())
-                    slice_wr_u32_le(s.recs, roff + 8, py.to_bits())
-                    s.recs[roff + 12] = pflags
+                    slice_wr_u32_le(g_recs, roff, pid)
+                    slice_wr_u32_le(g_recs, roff + 4, px.to_bits())
+                    slice_wr_u32_le(g_recs, roff + 8, py.to_bits())
+                    g_recs[roff + 12] = pflags
+
+                    let sk = s_sock[i].to(uint)
+                    let pdst = pcur[sk].to(uint)
+                    pcur[sk] = (pdst + 1).to(u32)
+                    p_slots[pdst] = i.to(u32)
                 }
                 i++
             }
@@ -2247,25 +2302,34 @@ class World {
             let blen = this.bcast.length
             if blen > 0 {
                 while s.bcast.length < blen : s.bcast.append(0)
+                let b_dst = s.bcast.view(0, blen)
+                let b_src = this.bcast.view(0, blen)
                 let bi: uint = 0
                 while bi < blen {
-                    s.bcast[bi] = this.bcast[bi]
+                    b_dst[bi] = b_src[bi]
                     bi++
                 }
             }
             s.bcast_len = blen
             s.tick = tick
             s.n_slots = n
+            s.total_alive = total_alive
+            s.max_join_tick = this.max_join_tick
+            s.last_respawn_tick = this.last_respawn_tick
+            s.has_chats = this.has_chats
         }
     }
 
     fn post_fanout() {
+        if this.any_kill[0] == 0 : return
+        this.any_kill[0] = 0
         let n = this.players.length
+        let players_v = this.players.view(0, n)
         let i: uint = 0
         while i < n {
             if this.slot_kill[i] != 0 {
                 this.slot_kill[i] = 0
-                let p = this.players.get(i) !? null
+                let p = players_v[i]
                 if isset(p) {
                     p.sync[SYNC_KILL] = 1
                 }
@@ -2289,5 +2353,16 @@ class World {
         }
         this.bcast.clear()
         this.tick += 1
+        let nt = this.tick
+        while this.delayed_free_head < this.delayed_free.length {
+            let df = this.delayed_free[this.delayed_free_head]
+            if df.ready_tick > nt : break
+            this.free_slots.append(df.slot)
+            this.delayed_free_head += 1
+        }
+        if this.delayed_free_head >= this.delayed_free.length {
+            this.delayed_free.clear()
+            this.delayed_free_head = 0
+        }
     }
 }

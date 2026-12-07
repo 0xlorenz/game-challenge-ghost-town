@@ -152,7 +152,7 @@ fn clean_chat(raw: String) String {
     return buf.to_string().trim()
 }
 
-class ClientMsg {
+struct ClientMsg {
     op: u8 (0)
     seq: u32 (0)
     dx: f32 (0.0)
@@ -162,74 +162,74 @@ class ClientMsg {
     name: String ("")
 }
 
-fn parse_client_frame(op: u8, payload: local &[u8]) ?ClientMsg {
+fn parse_client_frame(op: u8, payload: local &[u8]) ClientMsg {
     let len = payload.length
     if op == C_HELLO {
-        if len < 1 : return null
+        if len < 1 : return ClientMsg {}
         let n = payload[0].to(uint)
-        if 1 + n != len : return null
+        if 1 + n != len : return ClientMsg {}
         let name = n > 0 ? payload.view(1, n).to_string() : ""
         return ClientMsg { op: C_HELLO, name: name }
     }
     if op == C_MOVE {
-        if len != 12 : return null
+        if len != 12 : return ClientMsg {}
         let seq = slice_u32_le(payload, 0)
         let dx = slice_f32_le(payload, 4)
         let dy = slice_f32_le(payload, 8)
-        if !dx.is_finite() || !dy.is_finite() : return null
+        if !dx.is_finite() || !dy.is_finite() : return ClientMsg {}
         return ClientMsg { op: C_MOVE, seq: seq, dx: dx, dy: dy }
     }
     if op == C_USE {
-        if len != 4 : return null
+        if len != 4 : return ClientMsg {}
         return ClientMsg { op: C_USE, seq: slice_u32_le(payload, 0) }
     }
     if op == C_LAYER {
-        if len != 5 : return null
+        if len != 5 : return ClientMsg {}
         return ClientMsg { op: C_LAYER, seq: slice_u32_le(payload, 0), arg0: payload[4] }
     }
     if op == C_DEPOSIT {
-        if len != 0 : return null
+        if len != 0 : return ClientMsg {}
         return ClientMsg { op: C_DEPOSIT }
     }
     if op == C_BUY_UPGRADE {
-        if len != 1 : return null
+        if len != 1 : return ClientMsg {}
         return ClientMsg { op: C_BUY_UPGRADE, arg0: payload[0] }
     }
     if op == C_CHAT {
-        if len < 1 : return null
+        if len < 1 : return ClientMsg {}
         let n = payload[0].to(uint)
-        if 1 + n != len : return null
+        if 1 + n != len : return ClientMsg {}
         let txt = n > 0 ? payload.view(1, n).to_string() : ""
         return ClientMsg { op: C_CHAT, name: txt }
     }
     if op == C_CAPTURE {
-        if len != 2 : return null
+        if len != 2 : return ClientMsg {}
         return ClientMsg { op: C_CAPTURE, arg0: payload[0], arg1: payload[1] }
     }
     if op == C_TRAP {
-        if len != 0 : return null
+        if len != 0 : return ClientMsg {}
         return ClientMsg { op: C_TRAP }
     }
     if op == C_HIT {
-        if len != 1 : return null
+        if len != 1 : return ClientMsg {}
         return ClientMsg { op: C_HIT, arg0: payload[0] }
     }
     if op == C_CHEST {
-        if len != 1 : return null
+        if len != 1 : return ClientMsg {}
         return ClientMsg { op: C_CHEST, arg0: payload[0] }
     }
     if op == C_TETHER {
-        if len != 9 && len != 11 : return null
+        if len != 9 && len != 11 : return ClientMsg {}
         let gx = slice_f32_le(payload, 1)
         let gy = slice_f32_le(payload, 5)
-        if !gx.is_finite() || !gy.is_finite() : return null
+        if !gx.is_finite() || !gy.is_finite() : return ClientMsg {}
         let hid: u32 = len == 11 ? slice_u16_le(payload, 9).to(u32) : 0xFFFF
         return ClientMsg { op: C_TETHER, arg0: payload[0], dx: gx, dy: gy, seq: hid }
     }
     if op >= EXT_FIRST {
         return ClientMsg { op: op }
     }
-    return null
+    return ClientMsg {}
 }
 
 // Encode server core frames

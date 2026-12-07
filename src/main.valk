@@ -7,8 +7,12 @@ fn main(args: Array[String]) {
     let seed: u64 = 42
     let bind_host = "0.0.0.0"
     let terrain_path = "data/ghost_town_terrain.txt"
-    let threads = core.cpu_thread_count()
-    if threads < 1 : threads = 1
+    let cpus = core.cpu_thread_count()
+    // Pick exclusive zero-contention UDP socket worker count (divides NUM_PORTS = 16)
+    let threads: uint = 1
+    if cpus >= 8 : threads = 16
+    else if cpus >= 4 : threads = 8
+    else if cpus >= 2 : threads = 4
 
     let env_port = core.getenv("PORT") !? ""
     if !env_port.is_empty() {
@@ -82,7 +86,7 @@ fn main(args: Array[String]) {
     let udp = UdpServerPool.start(bind_host, port)
     let world = World.new(seed, map, udp)
     world.no_death = no_death
-    let pool = FanPool.new(threads, world.snap_lock, world.slot_kill)
+    let pool = FanPool.new(threads, world.snap_lock, world.slot_kill, world.any_kill)
 
     println("ghost-town listening on " + bind_host + ":" + port + ".." + (port.to(uint) + NUM_PORTS - 1) + " (seed=" + seed + ", threads=" + threads + ", terrain=" + (map.is_open ? "open" : terrain_path) + (no_death ? ", no-death=true" : "") + ")")
 
