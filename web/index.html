@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
   <title>Ghost Town — Haunted Frontier MMO</title>
-  <link rel="stylesheet" href="./style.css?v=8" />
+  <link rel="stylesheet" href="./style.css?v=9" />
 </head>
 <body>
   <canvas id="scene"></canvas>
@@ -17,7 +17,7 @@
       <h1>GHOST TOWN</h1>
       <p class="subtitle">Start in the Southern Safe Havens hunting Wisps. Head NORTH into deadlier canyons, catacombs &amp; 3× Hell-Rifts — buy upgrades anywhere with [B], auto-bank plasma in Safe Zones, and team up at the Northern Crown Citadel to slay The Phantom Emperor and earn your Crown!</p>
       <form id="join-form">
-        <input id="name-input" type="text" maxlength="16" placeholder="Ghostbuster name..." autocomplete="off" />
+        <input id="name-input" type="text" maxlength="16" placeholder="Ghostbuster name..." autocomplete="off" required />
         <button type="submit" class="btn-primary">ENTER GHOST TOWN</button>
       </form>
       <div class="controls-grid">
@@ -30,6 +30,7 @@
         <div><kbd>Q</kbd> Enter Catacomb</div>
       </div>
       <p id="conn-status" class="conn-status">Ready to connect</p>
+      <button id="btn-reset-save" type="button" class="btn-reset-save hidden">Reset saved progress</button>
     </div>
   </div>
 
@@ -140,6 +141,6 @@
   <!-- Toast Banner -->
   <div id="toast" class="toast hidden"></div>
 
-  <script type="module" src="./app.js?v=22"></script>
+  <script type="module" src="./app.js?v=23"></script>
 </body>
 </html>

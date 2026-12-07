@@ -1325,6 +1325,7 @@ function connect(name) {
 
   ws.onclose = () => {
     joined = false;
+    updateResetSaveBtn();
     $('#join-overlay').classList.remove('hidden');
     $('#conn-status').textContent = 'Disconnected. Click Enter to reconnect.';
   };
@@ -1364,6 +1365,7 @@ function handleFrame(op, r) {
     const tok = r.str();
     if (tok && tok.length === 64) {
       try { localStorage.setItem('gt_auth_token', tok); } catch (_) {}
+      updateResetSaveBtn();
     }
     return;
   }
@@ -1969,10 +1971,38 @@ $('#chat-form').addEventListener('submit', (e) => {
   inp.value = ''; inp.blur();
 });
 
+function updateResetSaveBtn() {
+  const btn = $('#btn-reset-save');
+  if (!btn) return;
+  let hasSave = false;
+  try { hasSave = !!localStorage.getItem('gt_auth_token'); } catch (_) {}
+  btn.classList.toggle('hidden', !hasSave);
+}
+
+try {
+  const savedName = (localStorage.getItem('gt_player_name') || '').trim().slice(0, 16);
+  if (savedName) $('#name-input').value = savedName;
+} catch (_) {}
+updateResetSaveBtn();
+
+$('#btn-reset-save').addEventListener('click', () => {
+  if (!confirm('Forget saved progression and start fresh?')) return;
+  try { localStorage.removeItem('gt_auth_token'); } catch (_) {}
+  updateResetSaveBtn();
+  $('#conn-status').textContent = 'Saved progress cleared — you will start fresh.';
+});
+
 $('#join-form').addEventListener('submit', (e) => {
   e.preventDefault();
   ensureAudio();
-  const name = $('#name-input').value.trim() || `Buster${Math.floor(100 + Math.random() * 900)}`;
+  const inp = $('#name-input');
+  const name = inp.value.trim();
+  if (!name) {
+    $('#conn-status').textContent = 'Please enter a Ghostbuster name.';
+    inp.focus();
+    return;
+  }
+  try { localStorage.setItem('gt_player_name', name); } catch (_) {}
   connect(name);
 });
 
