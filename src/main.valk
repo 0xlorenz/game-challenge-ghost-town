@@ -6,7 +6,7 @@ fn main(args: Array[String]) {
     let port: u16 = 7000
     let seed: u64 = 42
     let bind_host = "0.0.0.0"
-    let terrain_path = "data/ghost_town_terrain.txt"
+    let terrain_path = "terrain.txt"
     let accounts_path = "data/accounts.bin"
     let cpus = core.cpu_thread_count()
     // Pick exclusive zero-contention UDP socket worker count (divides NUM_PORTS = 16)

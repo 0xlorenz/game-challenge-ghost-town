@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate data/ghost_town_terrain.txt (400x400 cells, 25 units each, 10,000x10,000 world).
+"""Generate terrain.txt (400x400 cells, 25 units each, 10,000x10,000 world).
 
 South-to-North Haunted Frontier (no swamps!):
   - Bottom (y = 8400..9500): 4 Southern Starter Safe Havens (Wisps only outside towns)
@@ -101,7 +101,7 @@ def generate():
                         break
 
     os.makedirs("data", exist_ok=True)
-    out_path = os.path.join("data", "ghost_town_terrain.txt")
+    out_path = "terrain.txt"
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("free 1\n")
         f.write("hotspot 1\n")

@@ -22,6 +22,7 @@ value BEAM_DURATION_TICKS (14)
 value CHAT_COOLDOWN_TICKS (40)
 value FEED_COOLDOWN_TICKS (200)
 value HIT_INVULN_TICKS (24)
+value KNOCKOUT_TICKS (400) // 20 seconds at 20 Hz: spectral recovery (no teleport, cannot attack)
 value STUN_TICKS (45)
 value NAME_STRIDE (16)
 
@@ -649,6 +650,7 @@ class Player {
     trap_y: f32 (0.0)
     trap_until: u32 (0)
     invuln_until: u32 (0)
+    knockout_until: u32 (0)
     next_regen_tick: u32 (0)
     chat_ready_tick: u32 (0)
 
@@ -669,11 +671,17 @@ class Player {
     events: ByteBuffer (.new(128))
 
     fn compute_flags(tick: u32) u8 $inline {
-        let total_lv = this.stream_lv.to(uint) + this.reach_lv.to(uint) + this.cooler_lv.to(uint) + this.tank_lv.to(uint) + this.armor_lv.to(uint) + this.trap_lv.to(uint)
-        let tier = total_lv / 5
-        if tier > 5 : tier = 5
-        let f: u8 = tier.to(u8) & 7
-        if tick < this.beam_until : f |= 0x08
+        let f: u8 = 0
+        if tick < this.knockout_until {
+            // Tier 7 signals spectral/knocked-out state to all nearby clients (see-through, cannot beam)
+            f = 7
+        } else {
+            let total_lv = this.stream_lv.to(uint) + this.reach_lv.to(uint) + this.cooler_lv.to(uint) + this.tank_lv.to(uint) + this.armor_lv.to(uint) + this.trap_lv.to(uint)
+            let tier = total_lv / 5
+            if tier > 5 : tier = 5
+            f = tier.to(u8) & 7
+            if tick < this.beam_until : f |= 0x08
+        }
         if this.has_crown : f |= 0x10
         f |= (this.facing & 7) << 5
         return f
@@ -1025,8 +1033,8 @@ class World {
         this.next_id += 1
         let name = clean_name(raw_name, id)
 
-        // Spread spawns organically across the wide Southern Frontier Belt (low-level Wisp zone!)
-        // Keeps South->North progression while eliminating 30k-player spawn pileups!
+        // Spread spawns organically across all 7 Safe Zones and the central-south frontier
+        // so players start safely near camps and can reach any hotspot in period 0
         let sx: f32 = 4150.0
         let sy: f32 = 8820.0
         let tries: uint = 0
@@ -1034,14 +1042,17 @@ class World {
             let cx: f32 = 0.0
             let cy: f32 = 0.0
             if (this.rng.next() & 1) == 0 {
-                // Wide Southern Frontier meadows & trails (x=500..9500, y=7900..9500)
-                cx = (500.0 + this.rng.draw_f64() * 9000.0).to(f32)
-                cy = (7900.0 + this.rng.draw_f64() * 1600.0).to(f32)
+                // Wide balanced frontier trails & meadows (x=1200..8800, y=1400..8800)
+                cx = (1200.0 + this.rng.draw_f64() * 7600.0).to(f32)
+                cy = (1400.0 + this.rng.draw_f64() * 7400.0).to(f32)
             } else {
-                // Around the 4 Southern Starter Safe Havens with generous 280m spread
-                let pidx = (this.rng.next() % NUM_START_ZONES.to(u64)).to(uint)
+                // Balanced across South (0..3), Mid (4..5), and North (6) Safe Zones
+                let band = this.rng.next() % 3
+                let pidx: uint = 6
+                if band == 0 : pidx = (this.rng.next() % NUM_START_ZONES.to(u64)).to(uint)
+                else if band == 1 : pidx = 4 + (this.rng.next() % 2).to(uint)
                 let ang = math.TAU * this.rng.draw_f64()
-                let dist = 45.0 + this.rng.draw_f64() * 240.0
+                let dist = 45.0 + this.rng.draw_f64() * 200.0
                 cx = clamp_f32((portal_x(pidx).to(f64) + math.cos(ang) * dist).to(f32), 50.0, 9950.0)
                 cy = clamp_f32((portal_y(pidx).to(f64) + math.sin(ang) * dist).to(f32), 50.0, 9950.0)
             }
@@ -1189,6 +1200,13 @@ class World {
                 p.tether_haunt_id = 0xFFFF
                 return
             }
+            if this.tick < p.knockout_until {
+                p.tether_active = false
+                p.tether_progress = 0.0
+                p.tether_haunt_id = 0xFFFF
+                write_reject(p.events, C_TETHER, R_BAD_STATE)
+                return
+            }
             if tier == BOSS_TETHER_TIER {
                 if !this.boss_alive || p.layer != 0 || this.tick < p.overheat_until || is_in_sanctuary(p.x, p.y) {
                     p.tether_active = false
@@ -1273,6 +1291,10 @@ class World {
         }
         if ev.op == C_TRAP {
             p.active_hunter = true
+            if this.tick < p.knockout_until {
+                write_reject(p.events, C_TRAP, R_BAD_STATE)
+                return
+            }
             if p.trap_lv == 0 {
                 write_reject(p.events, C_TRAP, R_ZONE_LOCKED)
                 return
@@ -1527,28 +1549,16 @@ class World {
             p.send_profile(PROF_HIT, 0)
             return
         }
-        // Died! Lose all unbanked plasma (0 plasma) and respawn at the nearest Safe Zone!
+        // Knocked out! Lose all unbanked plasma and enter 20s spectral recovery (no teleport, cannot attack)
         let lost = p.plasma
         p.plasma = 0
-        let gidx = nearest_portal_idx(p.x, p.y)
-        let gx = portal_x(gidx)
-        let gy = portal_y(gidx)
-        let rx = gx + 52.0
-        let ry = gy + 28.0
-        if !this.map.allowed_at(rx, ry, 0) {
-            rx = gx
-            ry = gy
-        }
-        p.x = rx
-        p.y = ry
-        this.last_respawn_tick = this.tick
-        p.layer = 0
-        p.dir_x = 0.0
-        p.dir_y = 0.0
         p.hp = armor_max_hp(p.armor_lv)
-        p.invuln_until = this.tick + 40
+        p.knockout_until = this.tick + KNOCKOUT_TICKS
+        p.invuln_until = this.tick + KNOCKOUT_TICKS
         p.tether_active = false
         p.tether_progress = 0.0
+        p.tether_haunt_id = 0xFFFF
+        p.beam_until = 0
         p.heat = 0.0
         p.overheat_until = 0
         p.ambient_cd = 30
@@ -1890,8 +1900,8 @@ class World {
                 p.heat -= cool * 0.05
                 if p.heat < 0.0 : p.heat = 0.0
             }
-            // Server-Authoritative On-Sight Monster Aggro: ONLY fires from real, visible deterministic monsters in sight range!
-            if p.active_hunter {
+            // Server-Authoritative On-Sight Monster Aggro: hunters draw aggro once engaged in hunting (not while spectral)
+            if p.active_hunter && tick >= p.knockout_until {
                 if is_in_sanctuary(p.x, p.y) {
                     if p.ambient_cd < 18 : p.ambient_cd = 18
                 } else {
@@ -2192,7 +2202,7 @@ class World {
                     p.x = nx
                     p.y = ny
                 }
-                // Run server-authoritative combat & ambient aggro for active hunters (zero cost to idle/bot players!)
+                // Run server-authoritative combat & ambient aggro once a player engages in hunting
                 if p.active_hunter || p.tether_active || p.heat > 0.0 || p.hazards.length > 0 {
                     this.step_player_combat(p, tick)
                 }
@@ -2226,7 +2236,7 @@ class World {
                         let d2 = dx * dx + dy * dy
                         if d2 <= boss_notify_r2 {
                             this.boss_notify.append(p)
-                            if p.active_hunter && d2 <= boss_arena_r2 {
+                            if p.active_hunter && tick >= p.knockout_until && d2 <= boss_arena_r2 {
                                 this.boss_fighters.append(p)
                                 if d2 < boss_nearest_d2 {
                                     boss_nearest_d2 = d2

@@ -581,6 +581,7 @@ let trapReadyAt = 0;
 let trapTotalCd = 12000;
 let heat = 0;
 let overheatUntil = 0;
+let knockoutUntil = 0;
 let invulnUntil = 0;
 let hitFlashUntil = 0;
 let tankMeterShowUntil = 0;
@@ -636,7 +637,8 @@ function sendFrame(w) {
 // ------------------------------------------------------------ Terrain Loader
 async function loadTerrain() {
   try {
-    const res = await fetch('/data/ghost_town_terrain.txt');
+    let res = await fetch('./terrain.txt');
+    if (!res.ok) res = await fetch('/data/ghost_town_terrain.txt');
     if (!res.ok) return;
     const text = await res.text();
     const lines = text.split(/\r?\n/).filter((l) => l.length > 0 && !l.startsWith('free ') && !l.startsWith('hotspot '));
@@ -1011,7 +1013,8 @@ function updateCombatAndHazards(dt, now) {
 
   // Active Proton Tether aiming & Pack Heat (100% synced with server C_TETHER!)
   const overheated = now < overheatUntil;
-  const canFire = mouse.down && !shopOpen && !chatFocused && !overheated && !inSanctuary(me.rx, me.ry);
+  const spectral = now < knockoutUntil;
+  const canFire = mouse.down && !shopOpen && !chatFocused && !overheated && !spectral && !inSanctuary(me.rx, me.ry);
 
   if (canFire) {
     const wx = me.rx + (mouse.x - CW / 2) / ZOOM;
@@ -1626,19 +1629,19 @@ function handleFrame(op, r) {
     } else if (reason === 6) {
       sfxHit(true);
       triggerDamageFlash(true);
-      snapCamera = true;
+      knockoutUntil = performance.now() + 20000;
+      invulnUntil = knockoutUntil;
       tetheredGhost = null;
+      tetheredBoss = false;
       serverTetherGhost = null;
+      serverTetherBoss = false;
       bolts.length = 0;
       hazards.length = 0;
       heat = 0;
       overheatUntil = 0;
-      keys.clear();
-      lastDir = [0, 0];
-      const sz = nearestSafeZone(me.x, me.y).zone;
-      spawnParticles(sz.x, sz.y, '#ffd452', 30, 130);
-      addPopup(sz.x, sz.y - 30, 'RESPAWNED (0 PLASMA)', '#ff3b5c');
-      showToast(`You died! Respawned at ${sz.name} with 0 plasma${delta > 0 ? ` (lost ${fmtNum(delta)})` : ''}.`);
+      spawnParticles(me.rx, me.ry, '#7ef9ff', 28, 130);
+      addPopup(me.rx, me.ry - 30, 'SPECTRAL 20s (0 PLASMA)', '#7ef9ff');
+      showToast(`Knocked out! Spectral for 20s — cannot attack${delta > 0 ? ` (lost ${fmtNum(delta)} unbanked plasma)` : ''}.`);
     } else if (reason === 7) {
       addPopup(me.rx, me.ry - 24, '+1 ♥', '#39ff9c');
     } else if (reason === 8) {
@@ -1903,6 +1906,7 @@ function tryRadar() {
 
 function tryTrap() {
   if (!joined || shopOpen) return;
+  if (performance.now() < knockoutUntil) { showToast('Spectral recovery — cannot deploy traps yet!'); return; }
   if (prof.trap === 0) { showToast('Buy Electro-Trap (120 P) in Upgrades [B]!'); return; }
   if (performance.now() < trapReadyAt) return;
   sendFrame(new W(C.TRAP));
@@ -2616,11 +2620,12 @@ function drawBossHudBar(now) {
 
 function drawPlayer(x, y, name, flags, isMe, t, chatText, now) {
   const tier = flags & 7;
-  const firing = isMe ? (mouse.down && !shopOpen && !chatFocused && now >= overheatUntil && !inSanctuary(me.rx, me.ry)) : ((flags & 0x08) !== 0);
+  const spectral = isMe ? (now < knockoutUntil || tier === 7) : (tier === 7);
+  const firing = spectral ? false : (isMe ? (mouse.down && !shopOpen && !chatFocused && now >= overheatUntil && !inSanctuary(me.rx, me.ry)) : ((flags & 0x08) !== 0));
   const hasCrown = (flags & 0x10) !== 0;
   const full = isMe ? (prof.plasma >= prof.cap) : false;
   const d8 = (flags >> 5) & 7;
-  const accent = GEAR_COLORS[tier] || GEAR_COLORS[0];
+  const accent = spectral ? '#7ef9ff' : (GEAR_COLORS[tier] || GEAR_COLORS[0]);
   const aim = isMe ? me.aimAngle : Math.atan2(DIR8[d8][1], DIR8[d8][0]);
 
   ctx.save();
@@ -2676,7 +2681,11 @@ function drawPlayer(x, y, name, flags, isMe, t, chatText, now) {
     ctx.restore();
   }
 
-  if (isMe && now < invulnUntil && Math.floor(now / 70) % 2 === 0) ctx.globalAlpha = 0.45;
+  if (spectral) {
+    ctx.globalAlpha = 0.34 + Math.sin(t * 6) * 0.06;
+  } else if (isMe && now < invulnUntil && Math.floor(now / 70) % 2 === 0) {
+    ctx.globalAlpha = 0.45;
+  }
 
   ctx.beginPath();
   ctx.ellipse(0, 10, 10, 4.5, 0, 0, Math.PI * 2);
@@ -2706,6 +2715,13 @@ function drawPlayer(x, y, name, flags, isMe, t, chatText, now) {
   const selfHeartRows = isMe && prof.maxHp > 5 ? 2 : 1;
   if (isMe) {
     drawSelfVitals(now, t);
+    if (spectral && now < knockoutUntil) {
+      const remS = Math.ceil((knockoutUntil - now) / 1000);
+      ctx.font = '800 7.5px Inter, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#7ef9ff';
+      ctx.fillText(`SPECTRAL ${remS}s`, 0, 21);
+    }
     if (hasCrown) {
       const crownBaseY = selfHeartRows > 1 ? -46 : -36;
       drawCrownIcon(0, crownBaseY + Math.sin(t * 4) * 1.4, 1.05);
